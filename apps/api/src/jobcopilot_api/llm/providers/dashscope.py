@@ -1,6 +1,6 @@
 """DashscopeProvider — DashScope OpenAI-compatible endpoint (ADR-0003).
 
-Endpoint: `https://dashscope.aliyuncs.com/compatible-mode/v1`
+Endpoint: `settings.dashscope_openai_base_url`
 SDK:      OpenAI-compatible AsyncOpenAI;有 Langfuse key 时才走
           `langfuse.openai` 自动 instrument,否则走原生 OpenAI client。
           错误类仍从 `openai` 导(langfuse 只 wrap 客户端类,不 wrap 错误)。
@@ -42,8 +42,7 @@ from jobcopilot_api.llm.client import (
     ProviderResponse,
 )
 from jobcopilot_api.llm.errors import LLMAuthError, LLMTimeoutError, LLMUpstreamError
-
-DASHSCOPE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+from jobcopilot_api.settings import settings
 
 _QWEN_FLASH_MAX_COMPLETION_TOKENS = 131072
 _QWEN_FLASH_DEFAULT_REASONING_TOKENS = 131072
@@ -119,9 +118,11 @@ def _read_cache_creation_input_tokens(usage: Any) -> int:
 
 
 class DashscopeProvider(Provider):
-    def __init__(self, *, api_key: str, base_url: str = DASHSCOPE_BASE_URL) -> None:
+    def __init__(self, *, api_key: str, base_url: str | None = None) -> None:
         if not api_key:
             raise ValueError("DashscopeProvider requires a non-empty api_key")
+        if base_url is None:
+            base_url = settings.dashscope_openai_base_url
         self._client = build_async_openai_client(api_key=api_key, base_url=base_url)
 
     async def complete(

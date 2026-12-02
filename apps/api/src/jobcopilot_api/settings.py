@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     )
 
     dashscope_api_key: str = Field(default="")
+    dashscope_api_host: str = Field(default="")
     llm_provider: str = Field(default="dashscope")
 
     # 压测专用 stub 上游(loadtest/,P8):上游在压测中是常量不是变量 ——
@@ -132,6 +133,15 @@ class Settings(BaseSettings):
     # 时会放大压力,必须有熔断兜底)。
     upstream_breaker_threshold: int = Field(default=8, ge=1)
     upstream_breaker_cooldown_s: float = Field(default=20.0, gt=0)
+
+    @property
+    def dashscope_origin(self) -> str:
+        host = self.dashscope_api_host.strip() or "dashscope.aliyuncs.com"
+        return f"https://{host}"
+
+    @property
+    def dashscope_openai_base_url(self) -> str:
+        return f"{self.dashscope_origin}/compatible-mode/v1"
 
 
 settings = Settings()

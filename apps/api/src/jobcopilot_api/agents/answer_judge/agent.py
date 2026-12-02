@@ -54,7 +54,7 @@ from jobcopilot_api.llm.errors import (
     LLMUpstreamError,
 )
 from jobcopilot_api.llm.pricing import cost_for
-from jobcopilot_api.llm.providers.dashscope import DASHSCOPE_BASE_URL, chat_completion_options
+from jobcopilot_api.llm.providers.dashscope import chat_completion_options
 from jobcopilot_api.llm.tiers import Tier, tier_to_model
 from jobcopilot_api.schemas.agents.answer_judge import (
     AnswerJudgeInput,
@@ -350,13 +350,13 @@ def _get_tool_client() -> AsyncOpenAI:
         # P8 压测:stub 模式下 _create_chat_completion 不碰这个 client,
         # 无 key 也不报错。
         if settings.llm_provider == "stub":
-            _tool_client = AsyncOpenAI(api_key="stub", base_url=DASHSCOPE_BASE_URL)
+            _tool_client = AsyncOpenAI(api_key="stub", base_url=settings.dashscope_openai_base_url)
             return _tool_client
         if not settings.dashscope_api_key:
             raise LLMAuthError("AnswerJudge tool path requires DashScope API key")
         _tool_client = AsyncOpenAI(
             api_key=settings.dashscope_api_key,
-            base_url=DASHSCOPE_BASE_URL,
+            base_url=settings.dashscope_openai_base_url,
         )
     return _tool_client
 
