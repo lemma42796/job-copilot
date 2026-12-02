@@ -22,7 +22,8 @@ class DeadLetter(Exception):
 
 
 class RabbitMQJobQueue:
-    def __init__(self, url: str, name: str) -> None:
+    def __init__(self, url: str, name: str, prefetch: int | None = None) -> None:
+        self._prefetch = prefetch
         self._url = url
         self._name = name
         self._lock = asyncio.Lock()
@@ -62,7 +63,7 @@ class RabbitMQJobQueue:
     async def consume(self, handle: Callable[[int, bool], Awaitable[None]]) -> None:
         async with asyncio.timeout(BROKER_TIMEOUT_S):
             queue = await self._connect()
-            await queue.channel.set_qos(prefetch_count=settings.job_worker_concurrency)
+            await queue.channel.set_qos(prefetch_count=self._prefetch or settings.job_worker_concurrency)
 
         async with queue.iterator() as messages, asyncio.TaskGroup() as tasks:
             async for message in messages:

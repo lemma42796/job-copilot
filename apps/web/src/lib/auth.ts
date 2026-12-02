@@ -79,6 +79,6 @@ function notify(): void {
 export function handleUnauthorized(): void {
   clearSession();
   if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
-    window.location.href = `/login?next=${encodeURIComponent(window.location.pathname)}`;
+    window.location.href = `/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`;
   }
 }

@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from jinja2 import Environment, StrictUndefined
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from jobcopilot_api.models.prompt_version import PromptVersion
@@ -166,6 +166,8 @@ async def load_prompt_versions(
     out: dict[tuple[str, str], LoadedPrompt] = {}
 
     async with sessionmaker() as session, session.begin():
+        # 多个 API worker 首次启动时，串行注册同一批模板。
+        await session.execute(text("SELECT pg_advisory_xact_lock(90312030)"))
         for agent_name, version, path in walk_templates(root):
             content = path.read_text(encoding="utf-8")
             system, user_template = parse_template(content)

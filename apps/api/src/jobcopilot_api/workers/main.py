@@ -22,7 +22,7 @@ import structlog
 
 from jobcopilot_api.infra.logging import setup_logging
 from jobcopilot_api.infra.queue import close_queue
-from jobcopilot_api.workers import embed_worker, job_worker
+from jobcopilot_api.workers import embed_worker, job_worker, project_index
 
 logger = structlog.get_logger(__name__)
 
@@ -42,6 +42,7 @@ async def _amain() -> None:
     tasks = [
         asyncio.create_task(job_worker.run_forever(stop), name="job_worker"),
         asyncio.create_task(embed_worker.run_forever(stop), name="embed_worker"),
+        asyncio.create_task(project_index.run_forever(stop), name="project_index"),
         asyncio.create_task(job_worker.reap_forever(stop), name="job_reaper"),
     ]
     await stop.wait()
