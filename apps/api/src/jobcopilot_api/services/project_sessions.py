@@ -1,11 +1,12 @@
 """项目会话、用户控制和会话日志的持久化。"""
 import json
+from base64 import b64decode
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import HTTPException
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,7 +14,10 @@ from jobcopilot_api.llm.tiers import ReasoningEffort
 
 TurnState = Literal["queued", "running", "pausing", "paused", "interrupted", "succeeded", "failed"]
 RESUME_COMMANDS = {"继续", "恢复", "继续思考", "恢复思考", "请继续", "请恢复"}
-RUN_FIELDS = "id, turn_id, state, error, payload->>'content' AS content"
+MAX_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_IMAGE_TOTAL = 8 * 1024 * 1024
+RUN_FIELDS = """id, turn_id, state, error, payload->>'content' AS content,
+    coalesce(jsonb_array_length(payload->'images'),0) AS image_count"""
 SESSION_ACTIVITY = """JOIN LATERAL (
     SELECT id FROM coach_session_events WHERE session_id=s.id ORDER BY id DESC LIMIT 1
 ) activity ON true"""
@@ -23,12 +27,42 @@ class MessageInput(BaseModel):
     content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20000)]
 
 
-class TurnInput(MessageInput):
+class TurnInput(BaseModel):
+    content: Annotated[str, StringConstraints(strip_whitespace=True, max_length=20000)] = ""
     turn_id: UUID
     mode: Literal["auto", "plan", "chat", "resume", "start", "answer", "finish"] = "chat"
     interview_id: UUID | None = None
     reply_to: int | None = None
     reasoning_effort: ReasoningEffort | None = None
+    images: list[Annotated[str, StringConstraints(max_length=4 * ((MAX_IMAGE_BYTES + 2) // 3) + 32)]] = Field(
+        default_factory=list, max_length=3)
+
+    @model_validator(mode="after")
+    def check_content(self):
+        if not self.content and not self.images:
+            raise ValueError("请输入消息或添加图片")
+        if self.images and (self.interview_id or self.mode in ("start", "answer", "finish")):
+            raise ValueError("请在普通对话中发送图片")
+        total = 0
+        for image in self.images:
+            header, _, encoded = image.partition(",")
+            try:
+                data = b64decode(encoded, validate=True)
+            except ValueError as exc:
+                raise ValueError("图片内容无效") from exc
+            supported = (
+                (header == "data:image/png;base64" and data.startswith(b"\x89PNG\r\n\x1a\n"))
+                or (header == "data:image/jpeg;base64" and data.startswith(b"\xff\xd8\xff"))
+                or (header == "data:image/webp;base64" and data.startswith(b"RIFF") and data[8:12] == b"WEBP")
+            )
+            if not supported:
+                raise ValueError("请选择 PNG、JPG 或 WebP 图片")
+            if len(data) > MAX_IMAGE_BYTES:
+                raise ValueError("单张图片不能超过 4 MB")
+            total += len(data)
+        if total > MAX_IMAGE_TOTAL:
+            raise ValueError("图片合计不能超过 8 MB")
+        return self
 
 
 class SessionItem(BaseModel):
@@ -42,6 +76,8 @@ class SessionMessage(BaseModel):
     content: str
     interview_id: UUID | None
     interview_action: Literal["start", "answer", "finish"] | None
+    image_run_id: int | None = None
+    image_count: int = 0
 
 
 class RunStatus(BaseModel):
@@ -50,6 +86,7 @@ class RunStatus(BaseModel):
     state: TurnState
     error: str | None
     content: str
+    image_count: int = 0
 
 
 class SessionView(BaseModel):
@@ -147,8 +184,11 @@ async def session_view(db, session_id):
     # 在同一条语句的快照里同时读消息与回合，完成时不会先看到终态再漏掉回复。
     row = (await rows(db, """SELECT
         (SELECT coalesce(jsonb_agg(to_jsonb(m) ORDER BY m.id), '[]'::jsonb)
-            FROM (SELECT id,role,content,interview_id,interview_action FROM coach_messages
-                  WHERE session_id=:id) m) AS messages,
+            FROM (SELECT cm.id,cm.role,cm.content,cm.interview_id,cm.interview_action,
+                         r.id AS image_run_id, coalesce(jsonb_array_length(r.payload->'images'),0) AS image_count
+                  FROM coach_messages cm LEFT JOIN coach_turn_runs r
+                    ON r.turn_id=cm.turn_id AND r.session_id=cm.session_id AND cm.role='user'
+                  WHERE cm.session_id=:id) m) AS messages,
         (SELECT to_jsonb(r) FROM (SELECT """ + RUN_FIELDS + """ FROM coach_turn_runs
             WHERE session_id=:id ORDER BY id DESC LIMIT 1) r) AS run""", id=session_id))[0]
     return row
@@ -162,7 +202,7 @@ async def queue_turn(db: AsyncSession, project: int, session_id: int, payload: T
         return existing[0]
 
     command = payload.content.strip(" \t\r\n。！!？?，,")
-    is_resume = payload.mode == "auto" and command in RESUME_COMMANDS
+    is_resume = payload.mode == "auto" and not payload.images and command in RESUME_COMMANDS
     command_key = f"command:{payload.turn_id}"
     if is_resume:
         previous = await rows(db, f"""SELECT {RUN_FIELDS} FROM coach_turn_runs WHERE id=(
@@ -188,8 +228,11 @@ async def queue_turn(db: AsyncSession, project: int, session_id: int, payload: T
     run = created[0]
     await db.execute(text("""UPDATE coach_sessions SET title=:title WHERE id=:id AND NOT is_default
         AND NOT EXISTS (SELECT 1 FROM coach_turn_runs WHERE session_id=:id AND id<>:run)"""),
-        {"id": session_id, "run": run["id"], "title": " ".join(payload.content.split())[:60] or "新会话"})
-    await add_event(db, session_id, "user_message", payload.model_dump(mode="json"), run_id=run["id"])
+        {"id": session_id, "run": run["id"], "title": " ".join(payload.content.split())[:60] or "图片消息"})
+    event = payload.model_dump(mode="json", exclude={"images"})
+    if payload.images:
+        event["image_count"] = len(payload.images)
+    await add_event(db, session_id, "user_message", event, run_id=run["id"])
     await add_event(db, session_id, "queued", {}, run_id=run["id"])
     return run
 

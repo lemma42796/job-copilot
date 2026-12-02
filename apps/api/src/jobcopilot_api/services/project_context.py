@@ -70,9 +70,14 @@ async def session_history(db, run, *, interview_id=None):
         WHERE session_id=:id AND kind='history_summary' AND data->'result'->>'scope'=:scope
         ORDER BY id DESC LIMIT 1""", id=run.session_id, scope=scope)
     cursor = previous[0]["summary"] if previous else {"through": 0, "text": ""}
-    items = await rows(db, """SELECT id,role,content,interview_action FROM coach_messages
-        WHERE session_id=:id AND id>:through AND (CAST(:interview AS uuid) IS NULL OR interview_id=:interview)
-        ORDER BY id""", id=run.session_id, through=cursor["through"], interview=interview_id)
+    # 保留旧回合已存的图片信息。新回合的附件直接交给回答模型。
+    items = await rows(db, """SELECT m.id,m.role,m.content,m.interview_action,
+            e.data#>>'{result,output,description}' AS image_description
+        FROM coach_messages m LEFT JOIN coach_turn_runs r
+            ON r.turn_id=m.turn_id AND r.session_id=m.session_id AND m.role='user'
+        LEFT JOIN coach_session_events e ON e.run_id=r.id AND e.step_key='image_reading'
+        WHERE m.session_id=:id AND m.id>:through AND (CAST(:interview AS uuid) IS NULL OR m.interview_id=:interview)
+        ORDER BY m.id""", id=run.session_id, through=cursor["through"], interview=interview_id)
     if size(encode(items)) + size(cursor["text"]) > INPUT_LIMIT - RECENT_LIMIT:
         old, items = recent_split(items)
         if old:
@@ -83,7 +88,7 @@ async def session_history(db, run, *, interview_id=None):
                         "text": await summarize(db, run, encode({"earlier_summary": cursor["text"], "messages": old}))}
 
             cursor = await run.step(db, f"history:{scope}:{through}", "history_summary", compress)
-    return cursor["text"], [{key: item[key] for key in ("role", "content", "interview_action")
+    return cursor["text"], [{key: item[key] for key in ("role", "content", "interview_action", "image_description")
                               if item[key] is not None} for item in items]
 
 

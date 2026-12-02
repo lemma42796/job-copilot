@@ -14,6 +14,7 @@ from jobcopilot_api.llm.tiers import ReasoningEffort, Tier
 from jobcopilot_api.project_memory import PLAN_TEMPLATES, PROGRESS_NAME, PROGRESS_TEMPLATE
 from jobcopilot_api.services import project_search, project_vectors
 from jobcopilot_api.services.project_context import fit_prompt, session_history
+from jobcopilot_api.services.project_jobs import JobDescription, attach_jobs
 from jobcopilot_api.services.project_search import ReadSection, SearchNotes, SemanticSearch, excerpt
 from jobcopilot_api.services.project_sessions import rows, saved_turn
 from jobcopilot_api.services.project_turn import TurnRun
@@ -34,6 +35,7 @@ class Decision(BaseModel):
     search_notes: SearchNotes | None = None
     semantic_search: SemanticSearch | None = None
     edits: list[Edit] = Field(default_factory=list, max_length=24)
+    save_jobs: list[JobDescription] = Field(default_factory=list, max_length=5)
     reply: str = ""
 
 
@@ -69,7 +71,7 @@ def apply_edits(edits, mode, versions, originals, writable, templates):
 
 async def coach(db: AsyncSession, run: TurnRun, message: str,
                 mode: CoachMode, prompt: LoadedPrompt, *,
-                reasoning_effort: ReasoningEffort | None = None):
+                reasoning_effort: ReasoningEffort | None = None, images: list[str] | None = None):
     project, owner = run.project_id, run.owner
     state = (await rows(db, """SELECT name, revision, targets, resume_id FROM coach_projects
         WHERE id=:p AND user_id=:u""", p=project, u=owner))[0]
@@ -141,6 +143,7 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
                "history": history, "history_summary": summary, "files": [*versions, *templates],
                "jobs": [{**targets[j["id"]], "title": j["title"]} for j in jds],
                "tools": []}
+    image_parts = [{"type": "image_url", "image_url": {"url": image}} for image in images or ()]
     # 将原始输入作为可分页读取的虚拟文件，避免每次练习都塞入全部 JD。
     sources = {f"JD/{j['id']}": j["raw_text"] for j in jds}
     if resume:
@@ -162,12 +165,23 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
     seen_tools = {tool_key("read_section", ReadSection(name=name)) for name in required}
     read_for_edit = set(required)
     invalid_edits = set()
+    # 旧回合的 decision 只读到了图片转写。改用原图后从第一步重新判断。
+    step_name = "image_decision" if image_parts else "decision"
     step = 0
     while True:
-        decision = await run.model(db, f"decision:{step}", Decision, tier=Tier.STANDARD,
+        user = await fit_prompt(db, run, prompt, context)
+        messages = None
+        if image_parts:
+            messages = [
+                {"role": "system", "content": prompt.system},
+                {"role": "user", "content": [*image_parts, {"type": "text", "text": user}]},
+            ]
+        decision = await run.model(db, f"{step_name}:{step}", Decision, tier=Tier.STANDARD,
             system=prompt.system, temperature=0.2, reasoning_effort=reasoning_effort,
-            user=await fit_prompt(db, run, prompt, context), prompt_version_id=prompt.id)
+            user=user, messages=messages, prompt_version_id=prompt.id)
         step += 1
+        if image_parts and not message:
+            decision.save_jobs = []
         requests = [("read_section", req, read_section) for req in decision.read_section]
         if decision.search_notes:
             requests.append(("search_notes", decision.search_notes,
@@ -176,7 +190,7 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
             requests.append(("semantic_search", decision.semantic_search,
                 lambda q: project_vectors.semantic_search(db, project, owner, q)))
 
-        if decision.reply.strip() and all(tool_key(name, req) in seen_tools for name, req, _ in requests):
+        if (decision.reply.strip() or decision.save_jobs) and all(tool_key(name, req) in seen_tools for name, req, _ in requests):
             try:
                 # 恢复时工具结果来自日志，编辑仍以当前版本的完整原文校验。
                 for edit in decision.edits:
@@ -227,6 +241,11 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
             context["repeated_tools"] = "这些工具参数已经执行过。使用已有结果作答，或请求不同的工具参数。"
 
     await run.ready(db, hold=True)
+    if decision.save_jobs:
+        current_revision = await db.scalar(text("""SELECT revision FROM coach_projects
+            WHERE id=:p AND user_id=:u FOR NO KEY UPDATE"""), {"p": project, "u": owner})
+        if current_revision != state["revision"]:
+            raise HTTPException(409, "项目资料已更新，请重新发送")
     if updated:
         revision = await db.scalar(text("""UPDATE coach_projects SET revision=revision+1
             WHERE id=:p AND user_id=:u AND revision=:rev RETURNING revision"""),
@@ -244,7 +263,13 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
                 VALUES (:p,:name,:content,true) ON CONFLICT DO NOTHING RETURNING id"""
         if await db.scalar(text(sql), args) is None:
             raise HTTPException(409, "项目记忆已更新，请重新发送")
-    for role, content in [("user", message), ("assistant", decision.reply)]:
+    reply = decision.reply.strip()
+    if decision.save_jobs:
+        jobs = await attach_jobs(db, project, owner, decision.save_jobs,
+                                 source="image_upload" if images else "text_paste", reuse=True)
+        receipt = "已保存到目标岗位：" + "、".join(f"「{job['title']}」" for job in jobs)
+        reply = f"{receipt}\n\n{reply}" if reply else receipt
+    for role, content in [("user", message), ("assistant", reply)]:
         await db.execute(text("""INSERT INTO coach_messages(project_id,session_id,turn_id,role,content)
             VALUES (:p,:session,:token,:role,:content)"""),
             {"p": project, "session": run.session_id, "token": run.token, "role": role, "content": content})

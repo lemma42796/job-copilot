@@ -4,19 +4,22 @@ import json
 from datetime import date, datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
 from jobcopilot_api.infra.auth import CurrentUserId
 from jobcopilot_api.infra.db import get_session
-from jobcopilot_api.project_memory import PLAN_TEMPLATES, PROGRESS_NAME, PROJECT_GUIDE_V1
+from jobcopilot_api.project_memory import PLAN_TEMPLATES, PROGRESS_NAME, PROJECT_GUIDE_V2
 from jobcopilot_api.services import project_sessions, project_vectors
+from jobcopilot_api.services.project_jobs import MAX_TARGETS, JobDescription, attach_jobs
 from jobcopilot_api.services.project_search import SemanticSearch
 from jobcopilot_api.services.project_sessions import (
     MessageInput, RunStatus, SessionEvent, SessionItem, SessionView, TurnInput, rows,
 )
+from jobcopilot_api.services.resume_files import MAX_RESUME_CHARS, MAX_RESUME_FILE_BYTES, read_resume_file
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 Session = Annotated[AsyncSession, Depends(get_session)]
@@ -77,7 +80,7 @@ async def create_project(payload: ProjectInput, session: Session, user_id: Curre
     await session.execute(text("""
         INSERT INTO coach_documents(project_id,name,content,coach_memory)
         VALUES (:project,'AGENTS.md',:content,true)
-    """), {"project": project_id, "content": PROJECT_GUIDE_V1})
+    """), {"project": project_id, "content": PROJECT_GUIDE_V2})
     await project_sessions.create_session(session, project_id, default=True)
     await session.commit()
     return {"id": project_id, "name": payload.name, "sessions": []}
@@ -220,6 +223,18 @@ async def submit_turn(payload: TurnInput, project: Project, session_id: int, ses
     return run
 
 
+@router.get("/{project_id}/sessions/{session_id}/turns/{run_id}/images/{image_index}")
+async def get_turn_image(project: Project, session_id: int, run_id: int,
+                         image_index: int, session: Session) -> str:
+    await project_sessions.require_session(session, project, session_id)
+    image = await session.scalar(text("""SELECT payload->'images'->>CAST(:image_index AS integer)
+        FROM coach_turn_runs WHERE id=:run AND session_id=:session"""),
+        {"image_index": image_index, "run": run_id, "session": session_id}) if 0 <= image_index < 3 else None
+    if image is None:
+        raise HTTPException(404, "找不到图片")
+    return image
+
+
 @router.post("/{project_id}/sessions/{session_id}/turns/{run_id}/{action}", response_model=RunStatus)
 async def control_turn(project: Project, session_id: int, run_id: int,
                        action: Literal["pause", "resume"], session: Session):
@@ -246,18 +261,14 @@ class Target(BaseModel):
 
 class SourcesInput(BaseModel):
     resume_id: int | None = None
-    targets: list[Target] = Field(max_length=50)
+    targets: list[Target] = Field(max_length=MAX_TARGETS)
+    revision: int | None = None
 
 
 class ResumeInput(BaseModel):
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
-    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100000)]
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_RESUME_CHARS)]
     updated_at: datetime | None = None
-
-
-class JobDescription(BaseModel):
-    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
-    raw_text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class JobDescriptionEdit(JobDescription):
@@ -266,14 +277,9 @@ class JobDescriptionEdit(JobDescription):
 
 @router.post("/{project_id}/jobs", status_code=201)
 async def create_job_description(payload: JobDescription, project: Project, session: Session, user_id: CurrentUserId):
-    job = (await session.execute(text("""INSERT INTO jds(user_id,source,title,raw_text,parsed_payload)
-        VALUES (:u,'text_paste',:title,:raw_text,'{}') RETURNING id,title"""),
-        {"u": user_id, **payload.model_dump()})).mappings().one()
-    await session.execute(text("""UPDATE coach_projects SET revision=revision+1,
-        targets=targets || CAST(:target AS jsonb) WHERE id=:p"""),
-        {"p": project, "target": json.dumps([{"jd_id": job["id"], "priority": False, "interview_date": None}])})
+    jobs = await attach_jobs(session, project, user_id, [payload])
     await session.commit()
-    return dict(job)
+    return jobs[0]
 
 
 @router.get("/{project_id}/jobs/{job_id}")
@@ -304,7 +310,7 @@ async def edit_job_description(job_id: int, payload: JobDescriptionEdit, project
 @router.get("/{project_id}/sources")
 async def project_sources(project: Project, session: Session, user_id: CurrentUserId):
     state = (await rows(session, """
-        SELECT resume_id,targets,EXISTS (
+        SELECT resume_id,targets,revision,EXISTS (
             SELECT 1 FROM coach_documents WHERE project_id=:p AND NOT coach_memory
                 AND content ~ '[^[:space:]]'
         ) AS has_notes FROM coach_projects WHERE id=:p
@@ -331,21 +337,39 @@ async def select_sources(payload: SourcesInput, project: Project, session: Sessi
         "SELECT id FROM resumes WHERE id=:id AND user_id=:u AND deleted_at IS NULL"
     ), {"id": payload.resume_id, "u": user_id}):
         raise HTTPException(404, "找不到简历")
-    await session.execute(text("""UPDATE coach_projects SET resume_id=:resume,
-        targets=CAST(:targets AS jsonb), revision=revision+1 WHERE id=:p"""),
-        {"p": project, "resume": payload.resume_id,
-         "targets": json.dumps([t.model_dump(mode="json") for t in payload.targets])})
+    revision = await session.scalar(text("SELECT revision FROM coach_projects WHERE id=:p FOR NO KEY UPDATE"),
+                                    {"p": project})
+    if payload.revision is not None and payload.revision != revision:
+        raise HTTPException(409, "项目资料已更新，请确认当前选择再保存")
+    changed = await session.scalar(text("""UPDATE coach_projects SET resume_id=:resume,
+        targets=CAST(:targets AS jsonb), revision=revision+1 WHERE id=:p
+        AND (resume_id IS DISTINCT FROM :resume OR targets IS DISTINCT FROM CAST(:targets AS jsonb))
+        RETURNING revision"""), {"p": project, "resume": payload.resume_id,
+        "targets": json.dumps([t.model_dump(mode="json") for t in payload.targets])})
     await session.commit()
-    return payload
+    return {"targets": payload.targets, "resume_id": payload.resume_id, "revision": changed or revision}
 
 
 @router.post("/{project_id}/resumes", status_code=201)
 async def new_resume(payload: ResumeInput, project: Project, session: Session, user_id: CurrentUserId):
+    return await insert_resume(session, user_id, payload.title, payload.content, "markdown_paste")
+
+
+@router.post("/{project_id}/resumes/upload", status_code=201)
+async def upload_resume_file(file: UploadFile, project: Project, session: Session, user_id: CurrentUserId):
+    data = await file.read(MAX_RESUME_FILE_BYTES + 1)
+    if len(data) > MAX_RESUME_FILE_BYTES:
+        raise HTTPException(413, "简历文件不能超过 10 MB")
+    title, content, source = await run_in_threadpool(read_resume_file, file.filename or "", data)
+    return await insert_resume(session, user_id, title, content, source)
+
+
+async def insert_resume(session, user_id, title, content, source):
     resume_id = await session.scalar(text("""INSERT INTO resumes(user_id,source,title,content_md)
-        VALUES (:u,'markdown_paste',:title,:content) RETURNING id"""),
-        {"u": user_id, "title": payload.title, "content": payload.content})
+        VALUES (:u,:source,:title,:content) RETURNING id"""),
+        {"u": user_id, "source": source, "title": title, "content": content})
     await session.commit()
-    return {"id": resume_id, "title": payload.title}
+    return {"id": resume_id, "title": title}
 
 
 @router.get("/{project_id}/resumes/{resume_id}")
