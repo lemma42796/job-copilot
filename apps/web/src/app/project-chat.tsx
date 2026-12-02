@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Mic, Play, Square, X } from 'lucide-react';
+import { ArrowUp, Mic, Paperclip, Square, X } from 'lucide-react';
 import { Select } from '@/components/ui/select';
 import { jsonFetch } from '@/lib/api';
 import type { components } from '@jobcopilot/schemas';
@@ -11,6 +11,10 @@ type Run = components['schemas']['RunStatus'];
 type SessionEvent = components['schemas']['SessionEvent'];
 export type SessionItem = components['schemas']['SessionItem'];
 type Mode = 'auto' | 'chat' | 'plan' | 'resume';
+type Attachment = { uri: string; bytes: number; name: string };
+const NO_ATTACHMENTS: Attachment[] = [];
+const imageTypes = ['image/png', 'image/jpeg', 'image/webp'];
+const megabyte = 1024 * 1024;
 
 const coachActions = [
   { label: '简历分析', mode: 'resume', content: '请结合当前目标岗位分析我的简历。' },
@@ -18,7 +22,7 @@ const coachActions = [
   { label: '制定复习计划', mode: 'plan', content: '请根据当前岗位、简历和项目笔记，制定或更新复习计划。' },
 ] as const;
 
-const composerAction = 'flex size-10 shrink-0 items-center justify-center rounded-full bg-accent text-white enabled:hover:bg-accent-hover disabled:opacity-40';
+const composerAction = 'flex h-10 shrink-0 items-center justify-center rounded-full bg-accent text-white enabled:hover:bg-accent-hover disabled:opacity-40';
 
 const effortLabels = { low: '低', medium: '中', xhigh: '高' } as const;
 const effortOptions = Object.entries(effortLabels).map(([value, label]) => ({ value, label }));
@@ -31,14 +35,44 @@ const statusLabels: Record<Run['state'], string> = {
   queued: '等待执行…',
   running: '正在生成回复…',
   pausing: '正在保存当前步骤…',
-  paused: '已暂停，可以点击播放或输入“继续”。',
-  interrupted: '本轮执行中断，可以点击播放或输入“继续”。',
+  paused: '已暂停，点击「继续」或输入“继续”即可恢复。',
+  interrupted: '本轮执行中断，点击「继续」或输入“继续”即可恢复。',
   succeeded: '',
   failed: '本轮执行失败。',
 };
 const resumeCommands = new Set(['继续', '恢复', '继续思考', '恢复思考', '请继续', '请恢复']);
 function isResume(text: string) {
   return resumeCommands.has(text.trim().replace(/^[。！!？?，,]+|[。！!？?，,]+$/g, '').trim());
+}
+
+function readImage(file: File): Promise<Attachment> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve({ uri: String(reader.result), bytes: file.size, name: file.name });
+    reader.onerror = () => reject(new Error('无法读取图片，请重新选择'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function StoredImage({ path, index }: { path: string; index: number }) {
+  const [uri, setUri] = useState<string>();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const request = new AbortController();
+    jsonFetch<string>(path + '/' + index, { signal: request.signal }).then(setUri).catch(() => {
+      if (!request.signal.aborted) setFailed(true);
+    });
+    return () => request.abort();
+  }, [path, index]);
+  if (!uri) return <span className="text-sm text-muted">{failed ? '图片加载失败' : '正在加载图片…'}</span>;
+  return <img src={uri} alt={'图片 ' + (index + 1)} className="max-h-56 max-w-full rounded-lg object-contain" />;
+}
+
+function MessageImages({ path, runId, count }: { path?: string; runId?: number | null; count: number }) {
+  if (!path || !runId || !count) return null;
+  const imagesPath = `${path}/turns/${runId}/images`;
+  return <div className="flex flex-wrap gap-2">{Array.from({ length: count }, (_, index) =>
+    <StoredImage key={`${imagesPath}/${index}`} path={imagesPath} index={index} />)}</div>;
 }
 
 type SpeechResult = { results: ArrayLike<ArrayLike<{ transcript: string }>> };
@@ -120,12 +154,16 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
 }) {
   const [view, setView] = useState<SessionView>();
   const [message, setMessage] = useState('');
+  const [attachments, setAttachments] = useState<Attachment[]>(NO_ATTACHMENTS);
+  const [readingImages, setReadingImages] = useState(false);
   const [action, setAction] = useState('');
   const [error, setError] = useState('');
   const [connectionError, setConnectionError] = useState(false);
   const scroll = useRef<HTMLDivElement>(null);
+  const imageInput = useRef<HTMLInputElement>(null);
+  const readingRef = useRef(false);
   const actionRef = useRef(false);
-  const request = useRef<{ content: string; mode: Mode; id: string } | null>(null);
+  const request = useRef<{ content: string; mode: Mode; images: Attachment[]; id: string } | null>(null);
   const actionRevision = useRef(0);
   const mounted = useRef(false);
   const current = view?.run;
@@ -136,7 +174,8 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   const open = isActive || canResume;
   const latestInterview = view?.messages.filter(item => item.interview_id).at(-1);
   const interview = latestInterview?.interview_action !== 'finish' ? latestInterview : undefined;
-  const pendingContent = current && state !== 'succeeded' ? current.content : '';
+  const pending = state !== 'succeeded' ? current : undefined;
+  const canAttach = !open && !interview && !action;
   const ready = !path || Boolean(view);
   useEffect(() => {
     mounted.current = true;
@@ -148,7 +187,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   }, [open, action, onTurnOpen]);
   useEffect(() => {
     if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [view?.messages, pendingContent]);
+  }, [view?.messages, pending?.id]);
   useEffect(() => {
     if (!path || action) return;
     let stopped = false;
@@ -165,7 +204,10 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
           const submitted = request.current;
           if (submitted && submitted.id === updated.run?.turn_id) {
             request.current = null;
-            if (submitted.mode === 'auto') setMessage(current => current === submitted.content ? '' : current);
+            if (submitted.mode === 'auto') {
+              setMessage(current => current === submitted.content ? '' : current);
+              setAttachments(current => current === submitted.images ? NO_ATTACHMENTS : current);
+            }
             setError('');
           }
           setView(updated);
@@ -207,15 +249,49 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
     }
   }
 
-  async function send(content: string, mode: Mode) {
-    if (!ready || !content.trim() || actionRef.current) return;
-    if (open && (!canResume || mode !== 'auto' || !isResume(content))) return;
-    if (request.current?.content !== content || request.current.mode !== mode) {
-      request.current = { content, mode, id: crypto.randomUUID() };
+  async function addImages(files: File[]) {
+    if (!canAttach || !files.length || readingRef.current || actionRef.current) return;
+    setError('');
+    if (files.some(file => !imageTypes.includes(file.type))) {
+      setError('请选择 PNG、JPG 或 WebP 图片');
+      return;
+    }
+    if (files.some(file => file.size > 4 * megabyte)) {
+      setError('单张图片不能超过 4 MB');
+      return;
+    }
+    if (files.length + attachments.length > 3) {
+      setError('一次最多发送 3 张图片');
+      return;
+    }
+    if ([...files.map(file => file.size), ...attachments.map(image => image.bytes)].reduce((a, b) => a + b, 0) > 8 * megabyte) {
+      setError('图片合计不能超过 8 MB');
+      return;
+    }
+    readingRef.current = true;
+    setReadingImages(true);
+    try {
+      const loaded = await Promise.all(files.map(readImage));
+      setAttachments(current => [...current, ...loaded]);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      readingRef.current = false;
+      setReadingImages(false);
+    }
+  }
+
+  async function send(content: string, mode: Mode, images = NO_ATTACHMENTS) {
+    if (!ready || (!content.trim() && !images.length) || actionRef.current || readingRef.current) return;
+    if (open && (!canResume || images.length || mode !== 'auto' || !isResume(content))) return;
+    if (images.length && !canAttach) return;
+    if (request.current?.content !== content || request.current.mode !== mode || request.current.images !== images) {
+      request.current = { content, mode, images, id: crypto.randomUUID() };
     }
     const body = JSON.stringify({
       content, mode, turn_id: request.current.id, reasoning_effort: reasoningEffort,
       interview_id: interview?.interview_id, reply_to: interview?.id,
+      images: images.map(image => image.uri),
     });
     if (!path) {
       actionRef.current = true;
@@ -235,7 +311,10 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
       method: 'POST', body,
     }), () => {
       request.current = null;
-      if (mode === 'auto') setMessage(current => current === content ? '' : current);
+      if (mode === 'auto') {
+        setMessage(current => current === content ? '' : current);
+        setAttachments(current => current === images ? NO_ATTACHMENTS : current);
+      }
     });
   }
 
@@ -248,14 +327,18 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   return <div className="flex min-h-0 flex-1 flex-col">
     <div ref={scroll} className="min-h-0 flex-1 overflow-y-auto px-5">
       <div className="mx-auto flex min-h-full max-w-3xl flex-col justify-end gap-6 py-6">
-        {!view?.messages.length && !pendingContent && <p className="my-auto text-center text-2xl font-medium">
+        {!view?.messages.length && !pending && <p className="my-auto text-center text-2xl font-medium">
           {ready ? '今天想练什么？' : '正在读取对话…'}
         </p>}
         {view?.messages.map(item => <div key={item.id} aria-label={item.role === 'user' ? '我' : '教练'}
           className={'whitespace-pre-wrap break-words leading-7 ' + (item.role === 'user'
-            ? 'max-w-[85%] self-end rounded-apple-lg bg-input px-5 py-2.5' : 'w-full')}>{item.content}</div>)}
-        {pendingContent && <div className="max-w-[85%] self-end whitespace-pre-wrap break-words rounded-apple-lg bg-input px-5 py-2.5">
-          {pendingContent}
+            ? 'max-w-[85%] self-end rounded-apple-lg bg-input px-5 py-2.5' : 'w-full')}>
+          <MessageImages path={path} runId={item.image_run_id} count={item.image_count ?? 0} />
+          {item.content && <div>{item.content}</div>}
+        </div>)}
+        {pending && <div className="max-w-[85%] self-end whitespace-pre-wrap break-words rounded-apple-lg bg-input px-5 py-2.5">
+          <MessageImages path={path} runId={pending.id} count={pending.image_count ?? 0} />
+          {pending.content && <div>{pending.content}</div>}
         </div>}
         {visibleStatus && <p role="status" className="text-sm text-muted">{visibleStatus}</p>}
       </div>
@@ -268,39 +351,63 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
         <div className="flex flex-wrap gap-2">
           {coachActions.map(item => <button key={item.mode} type="button"
             className="rounded-lg border border-border px-3 py-2 text-sm disabled:opacity-50"
-            disabled={Boolean(action) || !ready} onClick={() => void send(item.content, item.mode)}>
+            disabled={Boolean(action) || !ready || readingImages} onClick={() => void send(item.content, item.mode)}>
             {item.label}
           </button>)}
         </div>
       </div>}
       <form className="chat-glass flex flex-col gap-2 rounded-apple-lg border border-border p-3 focus-within:border-accent/40"
-        onSubmit={event => { event.preventDefault(); void send(message, 'auto'); }}>
+        onSubmit={event => { event.preventDefault(); void send(message, 'auto', attachments); }}>
+        {attachments.length > 0 && <div className="flex flex-wrap gap-2 px-2">{attachments.map((image, index) =>
+          <div className="relative" key={index}>
+            <img src={image.uri} alt={image.name || '待发送图片'} className="size-20 rounded-lg border border-border object-cover" />
+            <button type="button" aria-label={`移除图片 ${index + 1}`} disabled={Boolean(action)}
+              className="absolute right-1 top-1 rounded-full bg-surface p-1"
+              onClick={() => { setAttachments(current => current.filter((_, i) => i !== index)); setError(''); }}><X size={14} /></button>
+          </div>)}</div>}
         <textarea rows={2} aria-label="项目消息"
           placeholder={canResume ? '输入“继续”以恢复本轮…' : interview ? '回答面试官…' : '给面试教练发消息…'}
           className="w-full resize-none px-2 py-1 outline-none placeholder:text-muted" value={message}
           maxLength={20000} disabled={isActive || Boolean(action)} onChange={event => setMessage(event.target.value)}
+          onPaste={event => {
+            if (!canAttach) return;
+            const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
+            if (!files.length) return;
+            if (!event.clipboardData.getData('text/plain')) event.preventDefault();
+            void addImages(files);
+          }}
           onKeyDown={event => {
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
               event.preventDefault();
-              void send(message, 'auto');
+              void send(message, 'auto', attachments);
             }
           }} />
         <div className="flex flex-wrap items-center justify-end gap-2">
+          {canAttach && <>
+            <input ref={imageInput} type="file" accept={imageTypes.join(',')} multiple hidden onChange={event => {
+              const files = Array.from(event.target.files ?? []);
+              event.target.value = '';
+              void addImages(files);
+            }} />
+            <button type="button" className="mr-auto rounded-full p-2 hover:bg-input disabled:opacity-40"
+              aria-label="添加图片" title="添加图片，也可直接粘贴截图" disabled={readingImages || attachments.length >= 3}
+              onClick={() => imageInput.current?.click()}><Paperclip size={19} /></button>
+          </>}
           <Select label="思考强度" showLabel value={reasoningEffort} options={effortOptions}
             disabled={open || Boolean(action)} className="rounded-full border-transparent bg-input text-sm font-medium"
             onValueChange={value => { if (isReasoningEffort(value)) onReasoningEffortChange(value); }} />
           {canResume && !action && <VoiceResume onResume={text => void send(text, 'auto')} />}
-          {open ? <button type="button" aria-label={canResume ? '恢复思考' : '暂停思考'}
-            title={canResume ? '恢复思考' : '暂停思考'}
-            className={composerAction}
+          {open ? <button type="button" aria-label={canResume ? '继续' : '暂停思考'}
+            title={canResume ? '继续' : '暂停思考'}
+            className={composerAction + (canResume ? ' px-4 text-sm font-medium' : ' w-10')}
             disabled={Boolean(action)} onClick={() => {
               if (canResume && isResume(message)) void send(message, 'auto');
               else control(canResume ? 'resume' : 'pause');
             }}>
-            {canResume ? <Play size={16} fill="currentColor" /> : <Square size={14} fill="currentColor" />}
+            {canResume ? '继续' : <Square size={14} fill="currentColor" />}
           </button> : <button type="submit" aria-label="发送" title="发送"
-            className={composerAction}
-            disabled={!ready || !message.trim() || Boolean(action)}><ArrowUp size={20} /></button>}
+            className={composerAction + ' w-10'}
+            disabled={!ready || (!message.trim() && !attachments.length) || Boolean(action) || readingImages}><ArrowUp size={20} /></button>}
         </div>
       </form>
     </div>

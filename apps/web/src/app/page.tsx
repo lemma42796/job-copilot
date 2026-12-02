@@ -180,6 +180,7 @@ function Workspace({ project, session, reasoningEffort, onNewSession, onSessionS
   const setDocuments = docs.setData;
   const onTurnFinished = useCallback(() => {
     refresh(n => n + 1);
+    refreshSources(n => n + 1);
     void jsonFetch<Item[]>(base + '/documents').then(setDocuments).catch(err => setError(String(err)));
   }, [base, setDocuments]);
 
@@ -207,7 +208,10 @@ function Workspace({ project, session, reasoningEffort, onNewSession, onSessionS
         disabled={!sessionPath} aria-expanded={drawer === 'log'}
         onClick={() => setDrawer(drawer === 'log' ? undefined : 'log')}><List size={17} /></button>
       <button type="button" className={toolbarButton + ' px-3'}
-        aria-expanded={drawer === 'files'} onClick={() => setDrawer(drawer === 'files' ? undefined : 'files')}>
+        aria-expanded={drawer === 'files'} onClick={() => {
+          if (drawer !== 'files') sourcesSaved();
+          setDrawer(drawer === 'files' ? undefined : 'files');
+        }}>
         <FolderOpen size={17} />项目资料
       </button>
     </header>
@@ -220,7 +224,7 @@ function Workspace({ project, session, reasoningEffort, onNewSession, onSessionS
     <aside hidden={drawer !== 'files'} className="project-drawer space-y-3">
       <button className="ml-auto block rounded-lg p-2 hover:bg-input" aria-label="关闭项目资料"
         onClick={() => setDrawer(undefined)}><X size={18} /></button>
-      <ProjectSources base={base} pending={turnOpen} onSaved={sourcesSaved} />
+      <ProjectSources base={base} generation={sourcesGeneration} pending={turnOpen} onSaved={sourcesSaved} />
     <section className={panel}>
       <h3 className="font-semibold">项目资料与记忆</h3>
       <ImportNote base={base} onImport={saved => {
@@ -232,7 +236,7 @@ function Workspace({ project, session, reasoningEffort, onNewSession, onSessionS
         <input type="file" accept=".md" className="mt-1 block max-w-full file:mr-2 file:rounded-apple file:bg-input file:px-3 file:py-1.5" disabled={!docs.data || uploading}
           onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) void upload(file); }} />
       </label>
-      <div className="flex flex-wrap gap-2">{docs.data?.map(d =>
+      <div className="flex max-h-64 flex-wrap gap-2 overflow-auto">{docs.data?.map(d =>
         <button key={d.id} className={field} aria-pressed={selected === d.id}
           onClick={() => select(selected === d.id ? undefined : d.id)}>{d.name}</button>
       )}</div>

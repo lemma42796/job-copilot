@@ -405,6 +405,23 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/projects/{project_id}/sessions/{session_id}/turns/{run_id}/images/{image_index}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Get Turn Image */
+        readonly get: operations["get_turn_image_api_projects__project_id__sessions__session_id__turns__run_id__images__image_index__get"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/projects/{project_id}/sessions/{session_id}/turns/{run_id}/{action}": {
         readonly parameters: {
             readonly query?: never;
@@ -509,6 +526,23 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/projects/{project_id}/resumes/upload": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Upload Resume File */
+        readonly post: operations["upload_resume_file_api_projects__project_id__resumes_upload_post"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/projects/{project_id}/resumes/{resume_id}": {
         readonly parameters: {
             readonly query?: never;
@@ -596,6 +630,11 @@ export interface components {
              * Format: date-time
              */
             readonly created_at: string;
+        };
+        /** Body_upload_resume_file_api_projects__project_id__resumes_upload_post */
+        readonly Body_upload_resume_file_api_projects__project_id__resumes_upload_post: {
+            /** File */
+            readonly file: string;
         };
         /** DocumentInput */
         readonly DocumentInput: {
@@ -782,6 +821,11 @@ export interface components {
             readonly error: string | null;
             /** Content */
             readonly content: string;
+            /**
+             * Image Count
+             * @default 0
+             */
+            readonly image_count: number;
         };
         /** SemanticSearch */
         readonly SemanticSearch: {
@@ -832,6 +876,13 @@ export interface components {
             readonly interview_id: string | null;
             /** Interview Action */
             readonly interview_action: SessionMessageInterview_action | null;
+            /** Image Run Id */
+            readonly image_run_id?: number | null;
+            /**
+             * Image Count
+             * @default 0
+             */
+            readonly image_count: number;
         };
         /** SessionView */
         readonly SessionView: {
@@ -845,6 +896,8 @@ export interface components {
             readonly resume_id?: number | null;
             /** Targets */
             readonly targets: readonly components["schemas"]["Target"][];
+            /** Revision */
+            readonly revision?: number | null;
         };
         /** SpendByFeatureItem */
         readonly SpendByFeatureItem: {
@@ -905,7 +958,10 @@ export interface components {
         };
         /** TurnInput */
         readonly TurnInput: {
-            /** Content */
+            /**
+             * Content
+             * @default
+             */
             readonly content: string;
             /**
              * Turn Id
@@ -924,6 +980,8 @@ export interface components {
             readonly reply_to?: number | null;
             /** Reasoning Effort */
             readonly reasoning_effort?: TurnInputReasoning_effort | null;
+            /** Images */
+            readonly images?: readonly string[];
         };
         /** UserOut */
         readonly UserOut: {
@@ -1936,6 +1994,43 @@ export interface operations {
             };
         };
     };
+    readonly get_turn_image_api_projects__project_id__sessions__session_id__turns__run_id__images__image_index__get: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: {
+                readonly authorization?: string | null;
+                readonly "x-user-id"?: string | null;
+            };
+            readonly path: {
+                readonly session_id: number;
+                readonly run_id: number;
+                readonly image_index: number;
+                readonly project_id: number;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Successful Response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": string;
+                };
+            };
+            /** @description Validation Error */
+            readonly 422: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     readonly control_turn_api_projects__project_id__sessions__session_id__turns__run_id___action__post: {
         readonly parameters: {
             readonly query?: never;
@@ -2210,6 +2305,44 @@ export interface operations {
         readonly requestBody: {
             readonly content: {
                 readonly "application/json": components["schemas"]["ResumeInput"];
+            };
+        };
+        readonly responses: {
+            /** @description Successful Response */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            readonly 422: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    readonly upload_resume_file_api_projects__project_id__resumes_upload_post: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: {
+                readonly authorization?: string | null;
+                readonly "x-user-id"?: string | null;
+            };
+            readonly path: {
+                readonly project_id: number;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "multipart/form-data": components["schemas"]["Body_upload_resume_file_api_projects__project_id__resumes_upload_post"];
             };
         };
         readonly responses: {

@@ -185,6 +185,7 @@ class LLMClient(Protocol):
         messages: list[ChatMessage] | None = None,
         response_schema: type[BaseModel] | None = None,
         cache_system: bool = True,
+        cache_response: bool = True,
         timeout_s: float | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
@@ -391,6 +392,7 @@ class BaseLLMClient:
         messages: list[ChatMessage] | None = None,
         response_schema: type[BaseModel] | None = None,
         cache_system: bool = True,
+        cache_response: bool = True,
         timeout_s: float | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
@@ -428,22 +430,21 @@ class BaseLLMClient:
             if messages is None and response_schema is not None
             else user
         )
-        cache_key_user = (
-            _messages_cache_key_text(first_messages)
-            if first_messages is not None
-            else first_user
-        )
-        cache_key = compute_cache_key(
-            model=cfg.model,
-            system="" if first_messages is not None else system,
-            user=cache_key_user,
-            response_format=response_format,
-            thinking_mode=cfg.thinking_mode,
-            reasoning_effort=cfg.reasoning_effort,
-            prompt_version_id=prompt_version_id,
-            temperature=temperature,
-            user_id=user_id,
-        )
+        can_cache = cache_response and on_token is None
+        cache_key_user = cache_key = ""
+        if can_cache:
+            cache_key_user = _messages_cache_key_text(first_messages) if first_messages is not None else first_user
+            cache_key = compute_cache_key(
+                model=cfg.model,
+                system="" if first_messages is not None else system,
+                user=cache_key_user,
+                response_format=response_format,
+                thinking_mode=cfg.thinking_mode,
+                reasoning_effort=cfg.reasoning_effort,
+                prompt_version_id=prompt_version_id,
+                temperature=temperature,
+                user_id=user_id,
+            )
 
         success = False
         error_code: str | None = None
@@ -451,12 +452,10 @@ class BaseLLMClient:
         try:
             # Streaming (on_token != None) skips cache: 半截缓存复杂度不值,
             # 且 drafter 必须真流出来给前端预览;ADR-0004 复用此契约。
-            cached_resp = (
-                await self._cache_store.get(cache_key) if on_token is None else None
-            )
+            cached_resp = await self._cache_store.get(cache_key) if can_cache else None
             if (
                 cached_resp is None
-                and on_token is None
+                and can_cache
                 and reasoning_effort is None
                 and feature != "project_coach"
             ):
@@ -619,7 +618,7 @@ class BaseLLMClient:
 
         # Cache miss + 成功 → 写入。streaming 不写(on_token 路径下 cached 永
         # 远是 False,但语义上 streaming 不该污染 cache)。
-        if not cached and on_token is None:
+        if not cached and can_cache:
             await self._cache_store.put(
                 cache_key=cache_key,
                 model=cfg.model,

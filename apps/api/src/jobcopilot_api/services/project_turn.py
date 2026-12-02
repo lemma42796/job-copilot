@@ -68,14 +68,16 @@ class TurnRun:
         return result
 
     async def model(self, db, key, schema: type[BaseModel], *, tier, system="", user="",
-                    temperature=0.0, reasoning_effort=None, prompt_version_id=None, max_tokens=None):
+                    temperature=0.0, reasoning_effort=None, prompt_version_id=None, max_tokens=None,
+                    messages=None):
         async def perform():
             await assert_can_spend(self.owner)
+            options = {"messages": messages, "cache_response": False} if messages is not None else {}
             result = await get_llm_client().complete(
                 feature="project_coach", tier=tier, user_id=self.owner, related_id=self.project_id,
                 related_entity="coach_project", trace_id=self.token.hex, system=system, user=user,
                 temperature=temperature, response_schema=schema, reasoning_effort=reasoning_effort,
-                prompt_version_id=prompt_version_id, max_tokens=max_tokens)
+                prompt_version_id=prompt_version_id, max_tokens=max_tokens, **options)
             if not isinstance(result.parsed, schema):
                 raise HTTPException(502, "教练回复格式异常，请重新发送")
             return {"output": result.parsed.model_dump(mode="json"), "model": result.model,

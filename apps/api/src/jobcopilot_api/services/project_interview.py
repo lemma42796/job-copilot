@@ -23,6 +23,10 @@ async def resolve_mode(db, run: TurnRun, payload, prompt):
     active = latest[0] if latest and latest[0]["interview_action"] != "finish" else None
     if (active["id"] if active else None) != payload.reply_to:
         raise HTTPException(409, "项目对话已更新，请刷新后继续")
+    if payload.images:
+        if active:
+            raise HTTPException(422, "请在普通对话中发送图片")
+        return payload.model_copy(update={"mode": "chat"})
     context = dict(in_interview=bool(active), history=list(reversed(recent)), message=payload.content)
     intent = await run.model(db, "intent", Intent, tier=Tier.CHEAP, system=prompt.system,
         reasoning_effort=payload.reasoning_effort,
