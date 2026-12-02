@@ -54,7 +54,7 @@ from jobcopilot_api.llm.errors import (
     LLMUpstreamError,
 )
 from jobcopilot_api.llm.pricing import cost_for
-from jobcopilot_api.llm.providers.dashscope import DASHSCOPE_BASE_URL
+from jobcopilot_api.llm.providers.dashscope import DASHSCOPE_BASE_URL, chat_completion_options
 from jobcopilot_api.llm.tiers import Tier, tier_to_model
 from jobcopilot_api.schemas.agents.answer_judge import (
     AnswerJudgeInput,
@@ -394,19 +394,19 @@ async def _create_chat_completion(
             ),
         )
 
+    cfg = tier_to_model(Tier.CHEAP)
     kwargs: dict[str, Any] = {
         "model": model,
         "messages": list(messages),
-        "timeout": tier_to_model(Tier.CHEAP).default_timeout_s,
-        "max_tokens": tier_to_model(Tier.CHEAP).default_max_tokens,
-        "temperature": TEMPERATURE,
-        "extra_body": {"enable_thinking": thinking_mode},
+        "timeout": cfg.default_timeout_s,
+        **chat_completion_options(
+            model=model,
+            thinking_mode=thinking_mode,
+            reasoning_effort=cfg.reasoning_effort,
+            max_tokens=cfg.default_max_tokens,
+            temperature=TEMPERATURE,
+        ),
     }
-    # 与 llm/providers/dashscope.py 保持一致:只发 reasoning_effort,不发
-    # thinking_budget(两者同设上游报错)。
-    effort = tier_to_model(Tier.CHEAP).reasoning_effort
-    if thinking_mode and effort is not None:
-        kwargs["extra_body"]["reasoning_effort"] = effort
     if tool_mode == "auto":
         kwargs["tools"] = [LOOKUP_TOOL_SPEC]
         kwargs["tool_choice"] = "auto"

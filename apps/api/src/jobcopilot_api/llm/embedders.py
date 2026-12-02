@@ -8,8 +8,8 @@ LLMClient 的 3 次 exp backoff,只 retry `LLMTimeoutError` / `LLMUpstreamError`
 
 百炼 wire 契约:OpenAI 兼容端点 `/compatible-mode/v1/embeddings`,
 请求 `model + input(str|list[str]) + dimensions + encoding_format`,
-响应 `data[].embedding` + `usage.prompt_tokens`(无 completion_tokens)。
-单行 ≤ 8192 tokens / 单 batch ≤ 10 行(STATUS.md S8 已锁)。
+响应 `data[].embedding` + `usage.total_tokens`(无 completion_tokens)。
+应用侧每批最多 10 条。
 """
 
 from __future__ import annotations
@@ -51,12 +51,13 @@ from jobcopilot_api.llm.providers.dashscope import DASHSCOPE_BASE_URL
 # ---------- 常量 ----------
 
 EMBED_DIMENSIONS = 1024
-EMBED_BATCH_LIMIT = 10  # 百炼 v4 单 batch 上限
-DEFAULT_EMBED_MODEL = "text-embedding-v4"
+EMBED_BATCH_LIMIT = 10
+DEFAULT_EMBED_MODEL = "qwen3.7-text-embedding"
 DEFAULT_DUMMY_MODEL = "dummy-embed-v0"
 
 # 百炼 embedding 实时单价(CNY / 1M input tokens)。Batch 价是其一半,M2 接 batch 时再补。
 EMBED_PRICE_PER_MILLION: dict[str, Decimal] = {
+    "qwen3.7-text-embedding": Decimal("0.5"),  # 华北2（北京）
     "text-embedding-v4": Decimal("0.5"),  # 0.0005 元 / 千 tokens
     "text-embedding-v3": Decimal("0.7"),  # 0.0007 元 / 千 tokens
 }
@@ -76,7 +77,7 @@ def embed_cost_for(*, model: str, tokens_in: int) -> Decimal:
 @dataclass(frozen=True)
 class EmbeddingResult:
     vectors: list[list[float]]  # parallel to input texts
-    tokens_in: int  # `usage.prompt_tokens`(embedding 无 completion_tokens)
+    tokens_in: int  # `usage.total_tokens`(embedding 无 completion_tokens)
     model: str
     cost_cny: Decimal
 
@@ -313,7 +314,7 @@ class DashscopeEmbedder:
             raise LLMAuthError(str(e)) from e
 
         vectors = [list(d.embedding) for d in resp.data]
-        tokens_in = _read_prompt_tokens(resp.usage)
+        tokens_in = int(resp.usage.total_tokens) if resp.usage is not None else 0
         cost = embed_cost_for(model=self._model, tokens_in=tokens_in)
         generation.end(
             output=f"{len(vectors)} vectors × {self._dim}d",
@@ -326,10 +327,3 @@ class DashscopeEmbedder:
             model=self._model,
             cost_cny=cost,
         )
-
-
-def _read_prompt_tokens(usage: Any) -> int:
-    """Embedding 响应只有 prompt_tokens / total_tokens(无 completion)。"""
-    if usage is None:  # pragma: no cover - 百炼始终返回 usage
-        return 0
-    return int(usage.prompt_tokens)

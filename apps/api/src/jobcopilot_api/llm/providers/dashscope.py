@@ -14,9 +14,7 @@ Error mapping (ADR-0004 D3):
     / BadRequestError / NotFoundError
     / UnprocessableEntityError               -> LLMAuthError (NOT retryable)
 
-The thinking-mode toggle for Qwen3.6 rides on `extra_body={"enable_thinking": ...}`
-in OpenAI-compat mode. If a future Qwen release moves it elsewhere, only this
-file needs to change.
+Qwen 的思考参数通过 OpenAI SDK 的 `extra_body` 传入。
 """
 
 from __future__ import annotations
@@ -46,6 +44,52 @@ from jobcopilot_api.llm.client import (
 from jobcopilot_api.llm.errors import LLMAuthError, LLMTimeoutError, LLMUpstreamError
 
 DASHSCOPE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+
+_QWEN_FLASH_MAX_COMPLETION_TOKENS = 131072
+_QWEN_FLASH_DEFAULT_REASONING_TOKENS = 131072
+_QWEN_FLASH_REASONING_TOKENS = {
+    "none": 0,
+    "minimal": 4096,
+    "low": 4096,
+    "medium": 16384,
+    "high": 262144,
+    "xhigh": 262144,
+    "max": 262144,
+}
+
+
+def chat_completion_options(
+    *,
+    model: str,
+    thinking_mode: bool,
+    reasoning_effort: str | None,
+    max_tokens: int,
+    temperature: float | None,
+) -> dict[str, Any]:
+    extra_body: dict[str, Any] = {"enable_thinking": thinking_mode}
+    if thinking_mode and reasoning_effort is not None:
+        # reasoning_effort 和 thinking_budget 同时传会被百炼拒绝。
+        extra_body["reasoning_effort"] = reasoning_effort
+
+    options: dict[str, Any] = {"extra_body": extra_body}
+    if model == "qwen3.8-flash":
+        reasoning_tokens = 0
+        if thinking_mode:
+            reasoning_tokens = _QWEN_FLASH_REASONING_TOKENS.get(
+                reasoning_effort or "", _QWEN_FLASH_DEFAULT_REASONING_TOKENS
+            )
+            if reasoning_tokens and temperature is not None:
+                temperature = max(temperature, 0.6)
+        # 调用方的 max_tokens 是正文预算。新参数同时计入思考 Token。
+        options["max_completion_tokens"] = min(
+            max_tokens + reasoning_tokens, _QWEN_FLASH_MAX_COMPLETION_TOKENS
+        )
+    else:
+        options["max_tokens"] = max_tokens
+
+    if temperature is not None:
+        options["temperature"] = temperature
+    return options
 
 
 def _read_cached_tokens(usage: Any) -> int:
@@ -95,17 +139,16 @@ class DashscopeProvider(Provider):
                 {"role": "user", "content": request.user},
             ],
             "timeout": request.timeout_s,
-            "max_tokens": request.max_tokens,
-            "extra_body": {"enable_thinking": request.thinking_mode},
+            **chat_completion_options(
+                model=request.model,
+                thinking_mode=request.thinking_mode,
+                reasoning_effort=request.reasoning_effort,
+                max_tokens=request.max_tokens,
+                temperature=request.temperature,
+            ),
         }
-        # reasoning_effort 与 thinking_budget 互斥(同设上游报错),这里只发前者。
-        # thinking 关闭时不下发,避免上游按 `none` 以外的档位重新开启思考。
-        if request.thinking_mode and request.reasoning_effort is not None:
-            kwargs["extra_body"]["reasoning_effort"] = request.reasoning_effort
         if request.response_format is not None:
             kwargs["response_format"] = request.response_format
-        if request.temperature is not None:
-            kwargs["temperature"] = request.temperature
 
         if on_token is not None:
             return await self._complete_stream(kwargs, on_token=on_token)

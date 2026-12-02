@@ -1,7 +1,7 @@
-"""Embedder 批量调用(M1)— 走百炼 text-embedding-v4。
+"""文本向量批量调用。
 
 config(docs/TECH_DESIGN.md):
-- model: text-embedding-v4(1024 维)
+- 向量维度: 1024
 - thinking: N/A(非聊天模型,不走 prompt)
 - 不走 prompt_versions 表
 

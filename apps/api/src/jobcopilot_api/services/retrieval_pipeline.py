@@ -10,7 +10,7 @@ docs/TECH_DESIGN.md 流程:
       ↓ 跨 query RRF 融合 + 去重
     fused chunks(top ~50 候选)
       ↓ 0 命中守门(< MIN_CHUNKS_FOR_QUIZ → raise NoChunksForQueryError)
-      ↓ reranker (qwen3-rerank,失败回退 hybrid 顺序)
+      ↓ reranker (失败回退 hybrid 顺序)
       ↓ post-rerank governance + dynamic clean-context selection
     selected 3-10 final context chunks(parent-doc 默认禁用)
       ↓ batch enrich note_title
