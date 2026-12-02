@@ -26,6 +26,12 @@ class ReadSection(BaseModel):
     offset: int = Field(default=0, ge=0)
 
 
+class ListFiles(BaseModel):
+    name_contains: FileName | None = None
+    after: FileName | None = None
+    limit: int = Field(default=20, ge=1, le=50)
+
+
 class SearchNotes(BaseModel):
     groups: list[KeywordGroup] = Field(min_length=1, max_length=8)
     name: FileName | None = None
@@ -97,6 +103,29 @@ async def check_owner(db: AsyncSession, project: int, owner: int) -> None:
                             {"project": project, "owner": owner})
     if found is None:
         raise HTTPException(404, "找不到项目")
+
+
+async def list_files(db: AsyncSession, project: int, owner: int, req: ListFiles, *,
+                     revision: int) -> dict:
+    # 在同一个查询中检查版本，避免列出本轮版本快照之外的文件。
+    result = await db.execute(text("""
+        SELECT p.revision, ARRAY(
+            SELECT d.name FROM coach_documents d WHERE d.project_id=p.id
+                AND (CAST(:name_contains AS text) IS NULL
+                     OR strpos(lower(d.name), lower(:name_contains)) > 0)
+                AND (CAST(:after_name AS text) IS NULL OR d.name > :after_name)
+            ORDER BY d.name LIMIT :limit
+        ) AS names
+        FROM coach_projects p WHERE p.id=:project AND p.user_id=:owner
+    """), {"project": project, "owner": owner, "name_contains": req.name_contains,
+           "after_name": req.after, "limit": req.limit + 1})
+    page = result.mappings().one_or_none()
+    if page is None:
+        raise HTTPException(404, "找不到项目")
+    if page["revision"] != revision:
+        raise HTTPException(409, "项目资料已更新，请重新发送")
+    names = page["names"][:req.limit]
+    return {"names": names, "next_after": names[-1] if len(page["names"]) > req.limit else None}
 
 
 async def search_notes(db: AsyncSession, project: int, owner: int, req: SearchNotes) -> list[dict]:
