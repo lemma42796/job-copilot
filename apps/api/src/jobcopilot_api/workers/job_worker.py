@@ -28,22 +28,8 @@ import structlog
 
 from jobcopilot_api.infra.db import get_sessionmaker
 from jobcopilot_api.infra.queue import DeadLetter, RabbitMQJobQueue, get_queue
-from jobcopilot_api.models.job import (
-    KIND_ANSWER_TURN,
-    KIND_JD_ANALYSIS,
-    KIND_QUIZ_CREATE,
-    KIND_SESSION_FINISH,
-    KIND_SESSION_SUBMIT,
-    Job,
-)
-from jobcopilot_api.schemas.quiz import AnswerTurnSubmitIn, QuizSessionCreateIn
-from jobcopilot_api.services import (
-    answer_service,
-    interview_service,
-    jd_service,
-    job_service,
-    quiz_service,
-)
+from jobcopilot_api.models.job import KIND_JD_ANALYSIS, Job
+from jobcopilot_api.services import jd_service, job_service
 from jobcopilot_api.settings import settings
 
 logger = structlog.get_logger(__name__)
@@ -53,46 +39,6 @@ Handler = Callable[[Job], EventStream]
 
 
 # ---------- handlers ----------
-
-
-def _quiz_create(job: Job) -> EventStream:
-    payload = dict(job.payload or {})
-    session_id = payload.pop("session_id", None)
-    return quiz_service.start_session_sse(
-        get_sessionmaker(),
-        QuizSessionCreateIn.model_validate(payload),
-        user_id=job.user_id,
-        session_id=session_id,
-    )
-
-
-def _answer_turn(job: Job) -> EventStream:
-    payload = dict(job.payload or {})
-    return interview_service.submit_answer_turn_sse(
-        get_sessionmaker(),
-        int(payload["session_id"]),
-        int(payload["order_index"]),
-        AnswerTurnSubmitIn.model_validate(payload["body"]),
-        user_id=job.user_id,
-    )
-
-
-def _session_finish(job: Job) -> EventStream:
-    payload = dict(job.payload or {})
-    return interview_service.finish_session_sse(
-        get_sessionmaker(),
-        int(payload["session_id"]),
-        user_id=job.user_id,
-    )
-
-
-def _session_submit(job: Job) -> EventStream:
-    payload = dict(job.payload or {})
-    return answer_service.submit_session_sse(
-        get_sessionmaker(),
-        int(payload["session_id"]),
-        user_id=job.user_id,
-    )
 
 
 def _jd_analysis(job: Job) -> EventStream:
@@ -106,10 +52,6 @@ def _jd_analysis(job: Job) -> EventStream:
 
 
 HANDLERS: dict[str, Handler] = {
-    KIND_QUIZ_CREATE: _quiz_create,
-    KIND_ANSWER_TURN: _answer_turn,
-    KIND_SESSION_FINISH: _session_finish,
-    KIND_SESSION_SUBMIT: _session_submit,
     KIND_JD_ANALYSIS: _jd_analysis,
 }
 

@@ -115,13 +115,7 @@ class Settings(BaseSettings):
     llm_semantic_cache_min_similarity: float = Field(default=0.97, ge=0.0, le=1.0)
     llm_semantic_cache_candidates: int = Field(default=20, ge=1)
 
-    # 短 query 跳过 rewrite;候选集不超过 top_k 时跳过 rerank。
-    query_rewrite_min_chars: int = Field(default=8, ge=0)
-    rerank_skip_when_candidates_le_top_k: bool = Field(default=True)
-
-    # embed worker 一轮并发多少个 batch(每 batch 上限 10,对齐百炼)。
     project_index_concurrency: int = Field(default=1, ge=1)
-    embed_worker_batch_concurrency: int = Field(default=4, ge=1)
 
     # ---------- P7 过载保护 ----------
 

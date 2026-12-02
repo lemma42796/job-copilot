@@ -12,14 +12,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from jobcopilot_api.infra.llm import get_llm_client
 from jobcopilot_api.infra.prompts import LoadedPrompt, render_user
 from jobcopilot_api.llm.tiers import ReasoningEffort, Tier
-from jobcopilot_api.services.project_search import semantic_search
+from jobcopilot_api.project_memory import PLAN_TEMPLATES, PROGRESS_NAME, PROGRESS_TEMPLATE
+from jobcopilot_api.services import project_search, project_vectors
 from jobcopilot_api.services.billing_service import assert_can_spend
+from jobcopilot_api.services.project_search import ReadSection, SearchNotes, SemanticSearch, excerpt
 
 
-class Read(BaseModel):
-    name: str
-    heading: str = ""
-    offset: int = Field(default=0, ge=0)
+CoachMode = Literal["chat", "plan", "resume"]
 
 
 class Edit(BaseModel):
@@ -29,9 +28,9 @@ class Edit(BaseModel):
 
 
 class Decision(BaseModel):
-    reads: list[Read] = Field(default_factory=list, max_length=12)
-    search: str = ""
-    semantic_query: str = Field(default="", max_length=2000)
+    read_section: list[ReadSection] = Field(default_factory=list, max_length=12)
+    search_notes: SearchNotes | None = None
+    semantic_search: SemanticSearch | None = None
     edits: list[Edit] = Field(default_factory=list, max_length=24)
     reply: str = ""
 
@@ -46,51 +45,33 @@ async def saved_turn(db, project, token):
         WHERE project_id=:project AND turn_id=:token ORDER BY id""", project=project, token=token)
 
 
-def excerpt(content: str, req: Read):
-    if req.heading:
-        lines = content.splitlines(keepends=True)
-        start = None
-        for idx, line in enumerate(lines):
-            heading = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
-            if not heading:
-                continue
-            if start is not None and len(heading[1]) <= level:
-                break
-            if start is None and heading[2] == req.heading:
-                start, level = idx, len(heading[1])
-        else:
-            idx = len(lines)
-        if start is None:
-            return {"error": "没有这个小节"}
-        content = "".join(lines[start:idx])
-    return {"text": content[req.offset:req.offset + 8000], "length": len(content)}
-
-
-def apply_edits(edits, mode, versions, originals, writable):
+def apply_edits(edits, mode, versions, originals, writable, templates):
     updated = {}
     for edit in edits:
-        if mode == "plan" and edit.name == "学习进度.md":
-            raise ValueError("更新计划时保留学习进度，只修改岗位要求和后续计划")
         name = edit.name
-        if name not in versions and name not in updated:
+        if mode == "plan" and name == PROGRESS_NAME:
+            raise ValueError("更新计划时请保留学习进度")
+        if mode != "plan" and name in PLAN_TEMPLATES and name not in versions:
+            raise ValueError("用户要求制定计划时才创建岗位要求和学习计划")
+        if name not in versions and name not in templates and name not in updated:
             if edit.before or not re.fullmatch(r"[^/\\\x00\r\n]{1,250}\.md", name):
                 raise ValueError("新专题名称或修改位置无效")
             updated[name] = edit.after
             continue
-        if name in versions and (name not in writable or name not in originals):
+        if name not in updated and (name not in writable or name not in originals):
             raise ValueError("AI 只能修改已读取的项目记忆")
         old = updated.get(name, originals.get(name, ""))
         if not edit.before or old.count(edit.before) != 1:
             raise ValueError("AI 没有定位到唯一的原文，请重试")
         updated[name] = old.replace(edit.before, edit.after, 1)
-    for name in updated.keys() - versions.keys():
+    for name in updated.keys() - versions.keys() - templates.keys():
         if name not in updated.get("AGENTS.md", ""):
             raise ValueError("新专题缺少导航条目")
     return updated
 
 
 async def coach(db: AsyncSession, project: int, owner: int, token: UUID, message: str,
-                mode: Literal["chat", "plan"], prompt: LoadedPrompt, *,
+                mode: CoachMode, prompt: LoadedPrompt, *,
                 reasoning_effort: ReasoningEffort | None = None):
     prior = await saved_turn(db, project, token)
     if prior:
@@ -99,22 +80,42 @@ async def coach(db: AsyncSession, project: int, owner: int, token: UUID, message
         WHERE id=:p AND user_id=:u""", p=project, u=owner))[0]
     if mode == "plan" and not state["targets"]:
         raise HTTPException(422, "请先选择目标岗位")
-    documents = await rows(db, """SELECT name, version, coach_memory FROM coach_documents
-        WHERE project_id=:p ORDER BY id""", p=project)
+    documents = await rows(db, "SELECT d.name,d.version,d.coach_memory " + project_search.OWNED_DOCUMENTS
+                           + " ORDER BY d.id", project=project, owner=owner)
     versions = {d["name"]: d["version"] for d in documents}
     writable = {d["name"] for d in documents if d["coach_memory"]}
+    templates = {}
+    if mode == "plan":
+        if any(name in versions and name not in writable for name in PLAN_TEMPLATES):
+            raise HTTPException(409, "项目已有与计划同名的个人文件，请保留原文并换名后再制定计划")
+        templates.update({name: body for name, body in PLAN_TEMPLATES.items() if name not in versions})
+    if PROGRESS_NAME not in versions:
+        templates[PROGRESS_NAME] = PROGRESS_TEMPLATE
+    writable.update(templates)
     originals = {}
+    tool_cache = {}
 
-    async def read(req):
-        if req.name not in versions:
+    async def read_section(req):
+        if req.name in sources:
+            return excerpt(sources[req.name], req)
+        if req.name in templates:
+            originals[req.name] = templates[req.name]
+        elif req.name not in versions:
             return {"error": "找不到文件"}
-        if req.name not in originals:
-            doc = await rows(db, """SELECT content, version FROM coach_documents
-                WHERE project_id=:p AND name=:name""", p=project, name=req.name)
+        elif req.name not in originals:
+            doc = await rows(db, "SELECT d.content,d.version " + project_search.OWNED_DOCUMENTS
+                             + " AND d.name=:name", project=project, owner=owner, name=req.name)
             if not doc or doc[0]["version"] != versions[req.name]:
                 raise HTTPException(409, "项目资料已更新，请重新发送")
             originals[req.name] = doc[0]["content"]
         return excerpt(originals[req.name], req)
+
+    async def cached_tool(name, req, run):
+        await project_search.check_owner(db, project, owner)
+        key = (name, req.model_dump_json())
+        if key not in tool_cache:
+            tool_cache[key] = await run(req)
+        return tool_cache[key]
 
     targets = {t["jd_id"]: t for t in state["targets"]}
     jds = await rows(db, """SELECT id, title, raw_text FROM jds WHERE user_id=:u
@@ -127,22 +128,25 @@ async def coach(db: AsyncSession, project: int, owner: int, token: UUID, message
     history = await rows(db, """SELECT role, content FROM coach_messages
         WHERE project_id=:p ORDER BY id DESC LIMIT 12""", p=project)
     context = {"project_id": project, "project": state["name"], "mode": mode, "request": message,
-               "history": list(reversed(history)), "files": list(versions),
+               "history": list(reversed(history)), "files": [*versions, *templates],
                "jobs": [{**targets[j["id"]], "title": j["title"]} for j in jds],
                "tools": []}
     # 将原始输入作为可分页读取的虚拟文件，避免每次练习都塞入全部 JD。
     sources = {f"JD/{j['id']}": j["raw_text"] for j in jds}
     if resume:
         sources["简历/当前"] = resume[0]["content_md"]
+    elif mode == "resume":
+        raise HTTPException(422, "请先选择简历")
     context["sources"] = list(sources)
     context["editable_memory"] = sorted(writable)
     note_names = set(versions) - writable
     consulted = set()
-    required = ["AGENTS.md", "学习进度.md"]
+    required = ["AGENTS.md", PROGRESS_NAME]
     if mode == "plan":
-        required += ["岗位要求.md", "学习计划.md"]
-        context["source_text"] = {k: excerpt(v, Read(name=k)) for k, v in sources.items()}
-    context["memory"] = {name: await read(Read(name=name)) for name in required}
+        required += PLAN_TEMPLATES.keys()
+        context["source_text"] = {k: excerpt(v, ReadSection(name=k)) for k, v in sources.items()}
+    context["memory"] = {name: await cached_tool("read_section", ReadSection(name=name), read_section)
+                         for name in required}
     for _ in range(7):
         await db.commit()  # 模型思考时释放数据库连接。
         await assert_can_spend(owner)
@@ -155,35 +159,42 @@ async def coach(db: AsyncSession, project: int, owner: int, token: UUID, message
         decision = result.parsed
         if not isinstance(decision, Decision):
             raise HTTPException(502, "AI 回复格式异常，请重试")
-        if not decision.reads and not decision.search and not decision.semantic_query and decision.reply.strip():
+        if not (decision.read_section or decision.search_notes or decision.semantic_search) and decision.reply.strip():
             try:
-                updated = apply_edits(decision.edits, mode, versions, originals, writable)
+                updated = apply_edits(decision.edits, mode, versions, originals, writable, templates)
                 if mode == "plan":
                     if note_names and not consulted:
                         raise ValueError("请先搜索项目笔记或读取相关笔记，再判断资料缺口")
-                    for name in ("岗位要求.md", "学习计划.md"):
-                        if updated.get(name, originals[name]).strip() == originals[name].strip() and versions[name] == 1:
+                    for name, template in PLAN_TEMPLATES.items():
+                        if originals[name].strip() == template.strip() and (
+                            not updated.get(name, "").strip() or updated[name].strip() == template.strip()
+                        ):
                             raise ValueError(f"请将首次分析结果写入{name}")
             except ValueError as exc:
                 context["tools"].append({"edit_error": str(exc)})
                 continue
             break
         observations = {}
-        for req in decision.reads:
-            if req.name in note_names:
+        if decision.read_section:
+            observations["read_section"] = []
+        for req in decision.read_section:
+            found = await cached_tool("read_section", req, read_section)
+            if req.name in note_names and "text" in found:
                 consulted.add(req.name)
-            observations[req.name + "/" + req.heading + "@" + str(req.offset)] = (
-                excerpt(sources[req.name], req) if req.name in sources else await read(req))
-        if decision.semantic_query.strip():
-            found = await semantic_search(db, project, owner, decision.semantic_query)
+            observations["read_section"].append({"request": req.model_dump(), "result": found})
+        if decision.search_notes:
+            req = decision.search_notes
+            found = await cached_tool("search_notes", req,
+                lambda q: project_search.search_notes(db, project, owner, q))
+            if req.name is None or req.name in note_names:
+                consulted.add("search_notes")
+            observations["search_notes"] = {"request": req.model_dump(), "matches": found}
+        if decision.semantic_search:
+            req = decision.semantic_search
+            found = await cached_tool("semantic_search", req,
+                lambda q: project_vectors.semantic_search(db, project, owner, q))
             consulted.update(m["name"] for m in found["matches"] if m["name"] in note_names)
-            observations["semantic_results"] = found
-        if decision.search.strip():
-            consulted.add(decision.search)
-            observations["matches"] = await rows(db, """SELECT name,
-                substr(content, greatest(1, strpos(lower(content),lower(:q))-100), 400) AS excerpt
-                FROM coach_documents WHERE project_id=:p AND strpos(lower(content),lower(:q))>0
-                ORDER BY id LIMIT 12""", p=project, q=decision.search)
+            observations["semantic_search"] = {"request": req.model_dump(), **found}
         context["tools"].append(observations)
     else:
         raise HTTPException(502, "AI 未能完成本轮整理，请缩小问题范围后重试")

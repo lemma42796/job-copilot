@@ -42,20 +42,7 @@ TERMINAL_JOB_STATUSES: frozenset[str] = frozenset(
     {SUCCEEDED, FAILED, INSUFFICIENT_BALANCE, DEADLINE_EXCEEDED}
 )
 
-# job kind — 与 workers/job_worker.py 的 handler 注册表一一对应。
-KIND_QUIZ_CREATE = "quiz_create"
-KIND_ANSWER_TURN = "answer_turn"
-KIND_SESSION_FINISH = "session_finish"
-KIND_SESSION_SUBMIT = "session_submit"
 KIND_JD_ANALYSIS = "jd_analysis"
-
-JOB_KIND_VALUES: tuple[str, ...] = (
-    KIND_QUIZ_CREATE,
-    KIND_ANSWER_TURN,
-    KIND_SESSION_FINISH,
-    KIND_SESSION_SUBMIT,
-    KIND_JD_ANALYSIS,
-)
 
 
 class Job(Base, IDMixin):

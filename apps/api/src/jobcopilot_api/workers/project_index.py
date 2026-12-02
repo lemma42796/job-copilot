@@ -9,7 +9,6 @@ from jobcopilot_api.agents.embedder.agent import embed_batch
 from jobcopilot_api.infra.db import get_sessionmaker
 from jobcopilot_api.infra.queue import RabbitMQJobQueue
 from jobcopilot_api.llm.embedders import EMBED_BATCH_LIMIT
-from jobcopilot_api.services.chunk_service import split_markdown
 from jobcopilot_api.settings import settings
 
 log = logging.getLogger(__name__)
@@ -18,8 +17,7 @@ log = logging.getLogger(__name__)
 async def process_batch(task_id: int) -> bool:
     async with get_sessionmaker()() as db, db.begin():
         # 等待投递事务提交；重复消费者按批串行领取剩余片段。
-        task = (await db.execute(text("""SELECT t.state,t.version,d.version AS current,p.user_id,
-            CASE WHEN t.state='pending' AND t.version=d.version THEN d.content END AS source
+        task = (await db.execute(text("""SELECT t.state,t.version,d.version AS current,p.user_id
             FROM coach_index_tasks t JOIN coach_documents d ON d.id=t.document_id
             JOIN coach_projects p ON p.id=d.project_id WHERE t.id=:id
             FOR UPDATE OF t"""), {"id": task_id})).mappings().first()
@@ -28,26 +26,13 @@ async def process_batch(task_id: int) -> bool:
         if task["version"] != task["current"]:
             await db.execute(text("DELETE FROM coach_index_tasks WHERE id=:id"), {"id": task_id})
             return False
-        if task["state"] in ("ready", "failed"):
+        if task["state"] != "building":
             return False
-        if task["state"] == "pending":
-            records = []
-            for part in split_markdown([], task["source"]):
-                # 超长无换行段落仍须满足单条 embedding 输入限制。
-                for pos in range(0, len(part.content), 2000):
-                    records.append({"id": task_id, "ordinal": len(records),
-                                    "heading": " / ".join(part.heading_path),
-                                    "body": part.content[pos:pos + 2000]})
-            for pos in range(0, len(records), 256):
-                await db.execute(text("""INSERT INTO coach_index_chunks(task_id,ordinal,heading,content)
-                    VALUES (:id,:ordinal,:heading,:body)"""), records[pos:pos + 256])
-            await db.execute(text("UPDATE coach_index_tasks SET state='building' WHERE id=:id"), {"id": task_id})
-            return True
         batch = (await db.execute(text("""SELECT ordinal,content FROM coach_index_chunks
             WHERE task_id=:id AND embedding IS NULL ORDER BY ordinal LIMIT :n"""),
             {"id": task_id, "n": EMBED_BATCH_LIMIT})).mappings().all()
         if not batch:
-            # 搜索同时检查 ready 和 d.version=t.version，编辑提交即隐藏旧版。
+            # 文档状态只统计当前版本，编辑提交即隐藏旧版。
             await db.execute(text("""UPDATE coach_index_tasks t SET state='ready'
                 FROM coach_documents d WHERE t.id=:id AND d.id=t.document_id AND d.version=t.version"""),
                 {"id": task_id})
@@ -67,10 +52,18 @@ async def handle(task_id: int, redelivered: bool) -> None:
     except Exception:
         log.exception("project index failed task=%s", task_id)
         async with get_sessionmaker()() as db, db.begin():
-            await db.execute(text("""UPDATE coach_index_tasks SET attempts=attempts+1,
-                published=false, available_at=now()+interval '30 seconds',
-                state=CASE WHEN attempts>=3 THEN 'failed' ELSE state END
-                WHERE id=:id AND state IN ('pending','building')"""), {"id": task_id})
+            await db.execute(text("""
+                WITH failed AS (
+                    UPDATE coach_index_tasks SET attempts=attempts+1,
+                        published=false, available_at=now()+interval '30 seconds',
+                        state=CASE WHEN attempts>=3 THEN 'failed' ELSE state END,
+                        whole_document=whole_document AND attempts<3
+                    WHERE id=:id AND state='building' RETURNING id,state
+                )
+                DELETE FROM coach_index_chunks WHERE embedding IS NULL AND task_id IN (
+                    SELECT id FROM failed WHERE state='failed'
+                )
+            """), {"id": task_id})
 
 
 async def dispatch(queue: RabbitMQJobQueue, stop: asyncio.Event) -> None:
@@ -81,7 +74,7 @@ async def dispatch(queue: RabbitMQJobQueue, stop: asyncio.Event) -> None:
                 SELECT t.id FROM coach_index_tasks t JOIN coach_documents d ON d.id=t.document_id
                 WHERE t.version<d.version ORDER BY t.id LIMIT 16 FOR UPDATE OF t SKIP LOCKED)"""))
             task_id = await db.scalar(text("""SELECT id FROM coach_index_tasks
-                WHERE NOT published AND state IN ('pending','building') AND available_at<=now()
+                WHERE NOT published AND state='building' AND available_at<=now()
                 ORDER BY available_at,id LIMIT 1 FOR UPDATE SKIP LOCKED"""))
             if task_id is not None:
                 await queue.publish(task_id)

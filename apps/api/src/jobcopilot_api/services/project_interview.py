@@ -8,6 +8,7 @@ from sqlalchemy import text
 from jobcopilot_api.infra.llm import get_llm_client
 from jobcopilot_api.infra.prompts import render_user
 from jobcopilot_api.llm.tiers import Tier
+from jobcopilot_api.project_memory import PROGRESS_NAME, PROGRESS_TEMPLATE
 from jobcopilot_api.services.billing_service import assert_can_spend
 from jobcopilot_api.services.project_coach import rows, saved_turn
 
@@ -118,10 +119,14 @@ async def run(db, project, owner, payload, prompt):
             return prior
         raise HTTPException(409, "项目已更新，请刷新后重试")
     if review:
-        await db.execute(text("""UPDATE coach_documents SET
-            content=content || :review, version=version+1
-            WHERE project_id=:p AND name='学习进度.md'"""),
-            {"p": project, "review": "\n\n- 模拟面试待复习：" + review})
+        await db.execute(text("""
+            INSERT INTO coach_documents(project_id,name,content,coach_memory)
+            VALUES (:p,:name,:template || :review,true)
+            ON CONFLICT (project_id,name) DO UPDATE SET
+                content=coach_documents.content || :review, version=coach_documents.version+1
+            WHERE coach_documents.coach_memory
+        """), {"p": project, "name": PROGRESS_NAME, "template": PROGRESS_TEMPLATE,
+              "review": "\n\n- 模拟面试待复习：" + review})
     for role, content in (("user", payload.content), ("assistant", reply)):
         await db.execute(text("""INSERT INTO coach_messages
             (project_id,turn_id,role,content,interview_id,interview_action)

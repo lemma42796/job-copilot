@@ -10,7 +10,7 @@
  */
 
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 
 import { ApiError, login as loginApi, register as registerApi } from '@/lib/api';
 import { setSession } from '@/lib/auth';
@@ -18,6 +18,10 @@ import { setSession } from '@/lib/auth';
 type Mode = 'login' | 'register';
 
 export default function LoginPage() {
+  return <Suspense fallback={null}><LoginForm /></Suspense>;
+}
+
+function LoginForm() {
   const router = useRouter();
   const params = useSearchParams();
   const next = params.get('next') || '/';

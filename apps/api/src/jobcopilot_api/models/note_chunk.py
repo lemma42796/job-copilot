@@ -1,14 +1,4 @@
-"""NoteChunk ORM — DATA_MODEL §5.2.
-
-heading-aware chunker 输出。folder_path / heading_path 反规范化(避免每次
-join notes)。content_tsv 是 GENERATED STORED 列(DDL 0016 写源端表达式
-`to_tsvector('simple', public.char_ngrams(content))`),ORM 不读不写。
-embedding 由 embed worker 异步算,nullable;hybrid search 端 WHERE
-embedding IS NOT NULL 过滤未算完的 chunk。
-
-ADR-0005 D1:不写 relationship();note_id FK 在 DDL 层声明
-ON DELETE CASCADE,ORM 只声明类型。
-"""
+"""保留旧笔记片段，供历史记录和岗位资料匹配使用。"""
 
 from __future__ import annotations
 
@@ -41,8 +31,6 @@ class NoteChunk(Base, IDMixin):
 
     content: Mapped[str] = mapped_column(Text(), nullable=False)
 
-    # content_tsv 是 GENERATED STORED 列 — DDL 0016 维护,ORM 不暴露(读 / 写
-    # 都不需要走 ORM,SQL 层 WHERE content_tsv @@ to_tsquery(...) 就行)。
 
     embedding: Mapped[list[float] | None] = mapped_column(Vector(1024))
     embed_model: Mapped[str | None] = mapped_column(String(50))
