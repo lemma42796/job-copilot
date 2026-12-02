@@ -6,6 +6,8 @@ import { usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { cn } from '@/lib/utils';
 
+import { AccountSettings } from './account-settings';
+
 export function Sidebar() {
   const pathname = usePathname();
   const [collapsed, setCollapsed] = useState(false);
@@ -26,7 +28,10 @@ export function Sidebar() {
   return (
     <aside
       className={cn(
-        'vibrancy-sidebar flex h-screen shrink-0 flex-col border-r border-border transition-[width] duration-200 ease-apple',
+        'flex shrink-0 flex-col border-border transition-[width] duration-200 ease-apple',
+        pathname === '/'
+          ? 'chat-glass relative z-0 my-3 ml-2 rounded-apple-lg border [--chat-glass-tint:var(--color-system-gray-6)]'
+          : 'vibrancy-sidebar h-screen border-r',
         collapsed ? 'w-16' : 'w-[220px]',
       )}
     >
@@ -49,6 +54,7 @@ export function Sidebar() {
         {pathname !== '/' && <Link href="/">面试项目</Link>}
         {pathname === '/' && <div id="project-list-slot" hidden={collapsed} />}
       </nav>
+      <AccountSettings collapsed={collapsed} />
     </aside>
   );
 }

@@ -1,17 +1,64 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { FolderOpen, List, Plus, SquarePen, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Folder, FolderOpen, List, Plus, SquarePen, X } from 'lucide-react';
+import Link from 'next/link';
+import { useRouter, useSearchParams } from 'next/navigation';
+import type { components } from '@jobcopilot/schemas';
 import { jsonFetch } from '@/lib/api';
 import { getStoredSession } from '@/lib/auth';
 
 import { ImportNote } from './import-note';
-import { ProjectChat, SessionLog } from './project-chat';
+import { isReasoningEffort, ProjectChat, SessionLog } from './project-chat';
 import type { ReasoningEffort, SessionItem } from './project-chat';
 import { ProjectSources } from './project-sources';
 
 type Item = { id: number; name: string };
+type Project = components['schemas']['ProjectItem'];
+const visibleSessions = 5;
+
+function projectHref(project: number, session?: number | 'new'): `/?${string}` {
+  return `/?project=${project}${session === undefined ? '' : `&session=${session}`}`;
+}
+
+function ProjectSection({ project, active, sessionId }: {
+  project: Project;
+  active: boolean;
+  sessionId?: number;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const recent = project.sessions.slice(0, visibleSessions);
+  const selected = active ? project.sessions.find(item => item.id === sessionId) : undefined;
+  const visible = expanded ? project.sessions : selected && !recent.includes(selected)
+    ? [...recent.slice(0, -1), selected] : recent;
+  const Icon = active ? FolderOpen : Folder;
+  const Chevron = expanded ? ChevronUp : ChevronDown;
+  return <li>
+    <Link href={projectHref(project.id)} prefetch={false}
+      className={'flex min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-input ' +
+        (active ? 'font-semibold' : '')}>
+      <Icon size={16} className="shrink-0 text-muted" />
+      <span className="truncate" title={project.name}>{project.name}</span>
+    </Link>
+    <ul id={`project-sessions-${project.id}`} className="ml-4 border-l border-border pl-2 text-sm">
+      {visible.map(item => <li key={item.id}>
+        <Link href={projectHref(project.id, item.id)} prefetch={false}
+          aria-current={active && item.id === sessionId ? 'page' : undefined}
+          className="block truncate rounded-md px-2 py-1.5 hover:bg-input aria-[current=page]:bg-selection aria-[current=page]:font-medium"
+          title={item.title}>{item.title}</Link>
+      </li>)}
+      {!project.sessions.length && <li className="px-2 py-1.5 text-muted">暂无会话</li>}
+    </ul>
+    {project.sessions.length > visibleSessions && <button type="button" aria-expanded={expanded}
+      aria-controls={`project-sessions-${project.id}`}
+      className="ml-6 flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted hover:bg-input"
+      onClick={() => setExpanded(value => !value)}>
+      <Chevron size={13} />{expanded ? '收起' : '展开显示'}
+    </button>}
+  </li>;
+}
+
 const indexLabels = {
   unindexed: '尚未向量化', pending: '等待向量化', building: '正在向量化',
   partial: '部分章节可语义搜索', ready: '可语义搜索', failed: '向量化失败',
@@ -24,9 +71,10 @@ function reasoningEffortStorageKey() {
   return email ? `jobcopilot.reasoning-effort:${email}` : 'jobcopilot.reasoning-effort';
 }
 
-const field = 'rounded-lg border border-border px-3 py-2';
+const field = 'rounded-apple border border-border px-3 py-2';
 const button = 'rounded-lg bg-accent px-3 py-2 text-white disabled:opacity-50';
-const panel = 'space-y-3 rounded-xl border border-border p-4';
+const panel = 'space-y-3 rounded-apple border border-border p-4';
+const toolbarButton = 'inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full text-sm enabled:hover:bg-input aria-expanded:bg-input disabled:opacity-40';
 
 function useResource<T>(path: string, generation = 0) {
   const [data, setData] = useState<T>();
@@ -107,20 +155,18 @@ function Editor({ base, id, generation, onSaved }: {
   </section>;
 }
 
-function Workspace({ project, reasoningEffort, onReasoningEffortChange }: {
-  project: Item;
+function Workspace({ project, session, reasoningEffort, onNewSession, onSessionStarted, onReasoningEffortChange }: {
+  project: Project;
+  session?: SessionItem;
   reasoningEffort: ReasoningEffort;
+  onNewSession: () => void;
+  onSessionStarted: (session: SessionItem, open: boolean) => void;
   onReasoningEffortChange: (effort: ReasoningEffort) => void;
 }) {
   const base = '/api/projects/' + project.id;
   const docs = useResource<Item[]>(base + '/documents');
   const [generation, refresh] = useState(0);
-  const [sessionGeneration, refreshSessions] = useState(0);
-  const sessions = useResource<SessionItem[]>(base + '/sessions', sessionGeneration);
-  const [sessionId, setSessionId] = useState<number>();
-  const current = sessions.data?.find(item => item.id === sessionId) ?? sessions.data?.[0];
-  const sessionPath = current ? base + '/sessions/' + current.id : undefined;
-  const [creatingSession, setCreatingSession] = useState(false);
+  const sessionPath = session ? base + '/sessions/' + session.id : undefined;
   const [sourcesGeneration, refreshSources] = useState(0);
   const sources = useResource<SourcesStatus>(base + '/sources', sourcesGeneration);
   const sourcesReady = sources.data?.resume_id != null && sources.data.targets.length > 0 && sources.data.has_notes;
@@ -130,37 +176,9 @@ function Workspace({ project, reasoningEffort, onReasoningEffortChange }: {
   const [turnOpen, setTurnOpen] = useState(false);
   const [error, setError] = useState('');
   const [drawer, setDrawer] = useState<'files' | 'log'>();
-  useEffect(() => {
-    const query = new URLSearchParams(window.location.search);
-    if (query.get('project') === String(project.id) && query.has('session')) {
-      setSessionId(Number(query.get('session')));
-    }
-  }, [project.id]);
-  useEffect(() => {
-    if (sessionId == null && current) setSessionId(current.id);
-  }, [sessionId, current]);
-  function openSession(id: number) {
-    setSessionId(id);
-    setDrawer(undefined);
-    const query = new URLSearchParams({ project: String(project.id), session: String(id) });
-    window.history.replaceState(null, '', '?' + query.toString());
-  }
-  async function newSession() {
-    setCreatingSession(true);
-    setError('');
-    try {
-      const saved = await jsonFetch<SessionItem>(base + '/sessions', { method: 'POST' });
-      sessions.setData(items => [saved, ...(items ?? [])]);
-      openSession(saved.id);
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setCreatingSession(false);
-    }
-  }
+  useEffect(() => { setDrawer(value => value === 'log' ? undefined : value); }, [sessionPath]);
   const setDocuments = docs.setData;
   const onTurnFinished = useCallback(() => {
-    refreshSessions(n => n + 1);
     refresh(n => n + 1);
     void jsonFetch<Item[]>(base + '/documents').then(setDocuments).catch(err => setError(String(err)));
   }, [base, setDocuments]);
@@ -178,33 +196,28 @@ function Workspace({ project, reasoningEffort, onReasoningEffortChange }: {
     } catch (err) { setError(String(err)); }
     finally { setUploading(false); }
   }
-  return <div className="relative flex h-full min-h-0 flex-col">
-    <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-2 px-5 py-2">
-      <h1 className="mr-auto truncate font-semibold">{project.name}</h1>
-      <select aria-label="当前会话" className="max-w-36 truncate rounded-lg bg-input px-2 py-1.5 text-sm sm:max-w-52"
-        disabled={!current} value={current?.id ?? ''} onChange={event => openSession(Number(event.target.value))}>
-        {!current && <option value="">读取会话…</option>}
-        {sessions.data?.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
-      </select>
-      <button type="button" className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-sm hover:bg-input disabled:opacity-40"
-        disabled={creatingSession || !sessions.data} onClick={() => void newSession()}>
+  return <div className="relative flex h-full min-h-0 flex-col bg-surface">
+    <header className="chat-glass relative mx-4 mt-3 flex min-h-14 shrink-0 flex-wrap items-center gap-1 rounded-apple-lg border border-border px-3 py-2 sm:mx-5">
+      <h1 className="mr-auto min-w-0 truncate px-2 font-semibold">{project.name}</h1>
+      <button type="button" className={toolbarButton + ' px-3'}
+        disabled={!session} onClick={onNewSession}>
         <Plus size={17} />新会话
       </button>
-      <button type="button" className="rounded-lg p-2 hover:bg-input" aria-label="会话日志" title="会话日志"
+      <button type="button" className={toolbarButton + ' w-9'} aria-label="会话日志" title="会话日志"
         disabled={!sessionPath} aria-expanded={drawer === 'log'}
         onClick={() => setDrawer(drawer === 'log' ? undefined : 'log')}><List size={17} /></button>
-      <button type="button" className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm hover:bg-input"
+      <button type="button" className={toolbarButton + ' px-3'}
         aria-expanded={drawer === 'files'} onClick={() => setDrawer(drawer === 'files' ? undefined : 'files')}>
         <FolderOpen size={17} />项目资料
       </button>
     </header>
-    {(error || docs.error || sessions.error || sources.error) &&
-      <p role="alert" className="px-5 text-sm text-danger">{error || docs.error || sessions.error || sources.error}</p>}
-    {sessionPath && <ProjectChat key={sessionPath} path={sessionPath} sourcesReady={sourcesReady}
+    {(error || docs.error || sources.error) &&
+      <p role="alert" className="px-5 text-sm text-danger">{error || docs.error || sources.error}</p>}
+    <ProjectChat key={sessionPath ?? 'new'} sessionsPath={base + '/sessions'} path={sessionPath} sourcesReady={sourcesReady}
       reasoningEffort={reasoningEffort} onReasoningEffortChange={onReasoningEffortChange}
-      onTurnFinished={onTurnFinished} onTurnOpen={setTurnOpen} />}
+      onSessionStarted={onSessionStarted} onTurnFinished={onTurnFinished} onTurnOpen={setTurnOpen} />
     {drawer === 'log' && sessionPath && <SessionLog key={sessionPath} path={sessionPath} onClose={() => setDrawer(undefined)} />}
-    <aside hidden={drawer !== 'files'} className="absolute inset-y-0 right-0 z-10 w-full max-w-md space-y-3 overflow-y-auto border-l border-border bg-surface p-4 shadow-apple">
+    <aside hidden={drawer !== 'files'} className="project-drawer space-y-3">
       <button className="ml-auto block rounded-lg p-2 hover:bg-input" aria-label="关闭项目资料"
         onClick={() => setDrawer(undefined)}><X size={18} /></button>
       <ProjectSources base={base} pending={turnOpen} onSaved={sourcesSaved} />
@@ -216,7 +229,7 @@ function Workspace({ project, reasoningEffort, onReasoningEffortChange }: {
         sourcesSaved();
       }} />
       <label className="block text-sm">上传 Markdown
-        <input type="file" accept=".md" className="mt-1 block" disabled={!docs.data || uploading}
+        <input type="file" accept=".md" className="mt-1 block max-w-full file:mr-2 file:rounded-apple file:bg-input file:px-3 file:py-1.5" disabled={!docs.data || uploading}
           onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) void upload(file); }} />
       </label>
       <div className="flex flex-wrap gap-2">{docs.data?.map(d =>
@@ -230,6 +243,12 @@ function Workspace({ project, reasoningEffort, onReasoningEffortChange }: {
 }
 
 export default function HomePage() {
+  return <Suspense fallback={null}><ProjectsPage /></Suspense>;
+}
+
+function ProjectsPage() {
+  const query = useSearchParams();
+  const router = useRouter();
   const [slot, setSlot] = useState<HTMLElement | null>(null);
   const [adding, setAdding] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('medium');
@@ -237,9 +256,7 @@ export default function HomePage() {
   useEffect(() => {
     try {
       const saved = window.localStorage.getItem(reasoningEffortStorageKey());
-      if (saved && ['low', 'medium', 'xhigh'].includes(saved)) {
-        setReasoningEffort(saved as ReasoningEffort);
-      }
+      if (isReasoningEffort(saved)) setReasoningEffort(saved);
     } catch {
       // 浏览器禁用本地存储时保留默认值。
     }
@@ -252,60 +269,75 @@ export default function HomePage() {
       // 浏览器禁用本地存储时，本次仍可切换档位。
     }
   }
-  const projects = useResource<Item[]>('/api/projects');
-  const [selected, select] = useState<number>();
+  const projects = useResource<Project[]>('/api/projects');
   const [name, setName] = useState('');
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
-  useEffect(() => {
-    const raw = new URLSearchParams(window.location.search).get('project');
-    if (raw) select(Number(raw));
-  }, []);
-  function open(id: number) {
-    select(id);
-    window.history.replaceState(null, '', '?project=' + id);
+  const projectId = query.get('project');
+  const current = projects.data?.find(project => String(project.id) === projectId) ?? projects.data?.[0];
+  const sessionId = current && String(current.id) === projectId ? query.get('session') : null;
+  const session = sessionId === null ? current?.sessions[0]
+    : current?.sessions.find(item => String(item.id) === sessionId);
+
+  function closeCreate() {
+    setAdding(false);
+    setName('');
+    setError('');
   }
-  const current = projects.data?.find(p => p.id === selected) ?? projects.data?.[0];
+
+  function onSessionStarted(project: Project, saved: SessionItem, open: boolean) {
+    if (open) router.replace(projectHref(project.id, saved.id), { scroll: false });
+    projects.setData(items => items?.map(item => item.id === project.id
+      ? { ...item, sessions: [saved, ...item.sessions.filter(entry => entry.id !== saved.id)] } : item));
+  }
+
   async function create() {
-    if (!name.trim()) return;
+    if (!name.trim() || creating) return;
     setCreating(true);
     setError('');
     try {
-      const saved = await jsonFetch<Item>('/api/projects', {
+      const saved = await jsonFetch<Project>('/api/projects', {
         method: 'POST', body: JSON.stringify({ name }),
       });
       projects.setData(items => [saved, ...(items ?? [])]);
-      setName('');
-      setAdding(false);
-      open(saved.id);
+      closeCreate();
+      router.push(projectHref(saved.id));
     } catch (err) { setError(String(err)); }
     finally { setCreating(false); }
   }
-  const createForm = (<form className="space-y-2" onSubmit={e => { e.preventDefault(); void create(); }}>
-          <input className={field + ' w-full'} aria-label="项目名称" placeholder="项目名称，如后端开发"
-            value={name} maxLength={120} disabled={creating} onChange={e => setName(e.target.value)} />
-          <button className={button} disabled={!projects.data || creating || !name.trim()}>创建项目</button>
-        </form>);
+  const createForm = <form className="space-y-2 pb-2"
+    onKeyDown={event => { if (event.key === 'Escape' && !creating) closeCreate(); }}
+    onSubmit={event => { event.preventDefault(); void create(); }}>
+    <input autoFocus className={field + ' w-full'} aria-label="项目名称" placeholder="项目名称，如后端开发"
+      value={name} maxLength={120} disabled={creating} onChange={event => setName(event.target.value)} />
+    <div className="flex gap-2 text-sm">
+      <button className={button} disabled={creating || !name.trim()}>创建项目</button>
+      <button type="button" className="rounded-lg px-3 py-2 hover:bg-input" disabled={creating}
+        onClick={closeCreate}>取消</button>
+    </div>
+  </form>;
   return <div className="h-full">
-    {slot && createPortal(<section className="mt-6 border-t border-border pt-4">
+    {slot && createPortal(<section className="mt-2 border-t border-border pt-3">
       <div className="flex items-center justify-between px-2 text-sm text-muted">
         <h2>我的项目</h2>
-        <button aria-label="新建项目" title="新建项目" className="rounded-lg p-2 hover:bg-input"
-          onClick={() => setAdding(!adding)}><SquarePen size={16} /></button>
+        <button type="button" aria-label="新建项目" title="新建项目" aria-expanded={adding}
+          disabled={creating || !projects.data} className="rounded-lg p-2 hover:bg-input"
+          onClick={() => { if (adding) closeCreate(); else setAdding(true); }}><SquarePen size={16} /></button>
       </div>
       {adding && current && createForm}
-        <ul>{projects.data?.map(p => <li key={p.id}>
-          <button className={'w-full rounded-lg p-2 text-left ' + (p.id === current?.id ? 'font-semibold bg-black/5' : '')}
-            onClick={() => open(p.id)}>{p.name}</button>
-        </li>)}</ul>
+      <ul className="space-y-2">{projects.data?.map(project => <ProjectSection key={project.id}
+        project={project} active={project.id === current?.id} sessionId={session?.id} />)}</ul>
+      {current && error && <p role="alert">{error}</p>}
+    </section>, slot)}
+    {current ? <Workspace key={current.id} project={current} session={session} reasoningEffort={reasoningEffort}
+      onNewSession={() => router.push(projectHref(current.id, 'new'), { scroll: false })}
+      onSessionStarted={(saved, open) => onSessionStarted(current, saved, open)}
+      onReasoningEffortChange={changeReasoningEffort} /> :
+      <div className="mx-auto flex h-full max-w-sm flex-col justify-center gap-4 p-5">
+        <h1 className="text-xl font-semibold">{projects.data ? '创建第一个面试项目' : '正在读取项目…'}</h1>
+        {projects.data && (adding ? createForm :
+          <button type="button" className={button + ' self-start'} onClick={() => setAdding(true)}>新建项目</button>)}
         {(error || projects.error) && <p role="alert">{error || projects.error}</p>}
-      </section>, slot)}
-      {current ? <Workspace key={current.id} project={current} reasoningEffort={reasoningEffort}
-        onReasoningEffortChange={changeReasoningEffort} /> :
-        <div className="mx-auto flex h-full max-w-sm flex-col justify-center gap-4 p-5">
-          <h1 className="text-xl font-semibold">{projects.data ? '创建第一个面试项目' : '正在读取项目…'}</h1>
-          {projects.data && createForm}
-          {(error || projects.error) && <p role="alert">{error || projects.error}</p>}
-        </div>}
+      </div>}
   </div>;
 }

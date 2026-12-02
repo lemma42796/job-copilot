@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { ArrowUp, Mic, Play, Square, X } from 'lucide-react';
+import { Select } from '@/components/ui/select';
 import { jsonFetch } from '@/lib/api';
 import type { components } from '@jobcopilot/schemas';
 
@@ -9,7 +10,6 @@ type SessionView = components['schemas']['SessionView'];
 type Run = components['schemas']['RunStatus'];
 type SessionEvent = components['schemas']['SessionEvent'];
 export type SessionItem = components['schemas']['SessionItem'];
-export type ReasoningEffort = 'low' | 'medium' | 'xhigh';
 type Mode = 'auto' | 'chat' | 'plan' | 'resume';
 
 const coachActions = [
@@ -18,7 +18,15 @@ const coachActions = [
   { label: '制定复习计划', mode: 'plan', content: '请根据当前岗位、简历和项目笔记，制定或更新复习计划。' },
 ] as const;
 
-const effortLabels = { low: '低', medium: '中', xhigh: '极高' } as const;
+const composerAction = 'flex size-10 shrink-0 items-center justify-center rounded-full bg-accent text-white enabled:hover:bg-accent-hover disabled:opacity-40';
+
+const effortLabels = { low: '低', medium: '中', xhigh: '高' } as const;
+const effortOptions = Object.entries(effortLabels).map(([value, label]) => ({ value, label }));
+export type ReasoningEffort = keyof typeof effortLabels;
+
+export function isReasoningEffort(value: string | null): value is ReasoningEffort {
+  return value !== null && Object.prototype.hasOwnProperty.call(effortLabels, value);
+}
 const statusLabels: Record<Run['state'], string> = {
   queued: '等待执行…',
   running: '正在生成回复…',
@@ -99,11 +107,14 @@ function VoiceResume({ onResume }: { onResume: (transcript: string) => void }) {
   </>;
 }
 
-export function ProjectChat({ path, sourcesReady, reasoningEffort, onReasoningEffortChange, onTurnFinished, onTurnOpen }: {
-  path: string;
+export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort, onReasoningEffortChange,
+  onSessionStarted, onTurnFinished, onTurnOpen }: {
+  path?: string;
+  sessionsPath: string;
   sourcesReady: boolean;
   reasoningEffort: ReasoningEffort;
   onReasoningEffortChange: (effort: ReasoningEffort) => void;
+  onSessionStarted: (session: SessionItem, open: boolean) => void;
   onTurnFinished: () => void;
   onTurnOpen: (open: boolean) => void;
 }) {
@@ -116,6 +127,7 @@ export function ProjectChat({ path, sourcesReady, reasoningEffort, onReasoningEf
   const actionRef = useRef(false);
   const request = useRef<{ content: string; mode: Mode; id: string } | null>(null);
   const actionRevision = useRef(0);
+  const mounted = useRef(false);
   const current = view?.run;
   const runId = current?.id;
   const state = current?.state;
@@ -125,7 +137,11 @@ export function ProjectChat({ path, sourcesReady, reasoningEffort, onReasoningEf
   const latestInterview = view?.messages.filter(item => item.interview_id).at(-1);
   const interview = latestInterview?.interview_action !== 'finish' ? latestInterview : undefined;
   const pendingContent = current && state !== 'succeeded' ? current.content : '';
-  const ready = Boolean(view);
+  const ready = !path || Boolean(view);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   useEffect(() => {
     onTurnOpen(open || Boolean(action));
     return () => onTurnOpen(false);
@@ -134,7 +150,7 @@ export function ProjectChat({ path, sourcesReady, reasoningEffort, onReasoningEf
     if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
   }, [view?.messages, pendingContent]);
   useEffect(() => {
-    if (action) return;
+    if (!path || action) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     const abort = new AbortController();
@@ -169,7 +185,7 @@ export function ProjectChat({ path, sourcesReady, reasoningEffort, onReasoningEf
   }, [path, ready, runId, state, open, action, onTurnFinished]);
 
   async function updateRun(label: string, fetchRun: () => Promise<Run>, after?: () => void) {
-    if (actionRef.current) return;
+    if (!path || actionRef.current) return;
     actionRef.current = true;
     actionRevision.current += 1;
     setAction(label);
@@ -192,18 +208,31 @@ export function ProjectChat({ path, sourcesReady, reasoningEffort, onReasoningEf
   }
 
   async function send(content: string, mode: Mode) {
-    if (!view || !content.trim() || actionRef.current) return;
+    if (!ready || !content.trim() || actionRef.current) return;
     if (open && (!canResume || mode !== 'auto' || !isResume(content))) return;
     if (request.current?.content !== content || request.current.mode !== mode) {
       request.current = { content, mode, id: crypto.randomUUID() };
     }
-    const id = request.current.id;
+    const body = JSON.stringify({
+      content, mode, turn_id: request.current.id, reasoning_effort: reasoningEffort,
+      interview_id: interview?.interview_id, reply_to: interview?.id,
+    });
+    if (!path) {
+      actionRef.current = true;
+      setAction('正在提交…');
+      setError('');
+      try {
+        const saved = await jsonFetch<SessionItem>(sessionsPath, { method: 'POST', body });
+        onSessionStarted(saved, mounted.current);
+      } catch (err) {
+        setError(String(err));
+        setAction('');
+        actionRef.current = false;
+      }
+      return;
+    }
     await updateRun('正在提交…', () => jsonFetch<Run>(path + '/turns', {
-      method: 'POST',
-      body: JSON.stringify({
-        content, mode, turn_id: id, reasoning_effort: reasoningEffort,
-        interview_id: interview?.interview_id, reply_to: interview?.id,
-      }),
+      method: 'POST', body,
     }), () => {
       request.current = null;
       if (mode === 'auto') setMessage(current => current === content ? '' : current);
@@ -211,27 +240,27 @@ export function ProjectChat({ path, sourcesReady, reasoningEffort, onReasoningEf
   }
 
   function control(kind: 'pause' | 'resume') {
-    if (!current) return;
+    if (!path || !current) return;
     void updateRun(kind === 'pause' ? '正在暂停…' : '正在恢复…',
       () => jsonFetch<Run>(path + '/turns/' + current.id + '/' + kind, { method: 'POST' }));
   }
   const visibleStatus = action || (state ? statusLabels[state] : '');
-  return <>
+  return <div className="flex min-h-0 flex-1 flex-col">
     <div ref={scroll} className="min-h-0 flex-1 overflow-y-auto px-5">
       <div className="mx-auto flex min-h-full max-w-3xl flex-col justify-end gap-6 py-6">
         {!view?.messages.length && !pendingContent && <p className="my-auto text-center text-2xl font-medium">
-          {view ? '今天想练什么？' : '正在读取对话…'}
+          {ready ? '今天想练什么？' : '正在读取对话…'}
         </p>}
         {view?.messages.map(item => <div key={item.id} aria-label={item.role === 'user' ? '我' : '教练'}
           className={'whitespace-pre-wrap break-words leading-7 ' + (item.role === 'user'
-            ? 'max-w-[85%] self-end rounded-3xl bg-input px-5 py-2.5' : 'w-full')}>{item.content}</div>)}
-        {pendingContent && <div className="max-w-[85%] self-end whitespace-pre-wrap break-words rounded-3xl bg-input px-5 py-2.5">
+            ? 'max-w-[85%] self-end rounded-apple-lg bg-input px-5 py-2.5' : 'w-full')}>{item.content}</div>)}
+        {pendingContent && <div className="max-w-[85%] self-end whitespace-pre-wrap break-words rounded-apple-lg bg-input px-5 py-2.5">
           {pendingContent}
         </div>}
         {visibleStatus && <p role="status" className="text-sm text-muted">{visibleStatus}</p>}
       </div>
     </div>
-    <div className="mx-auto w-full max-w-3xl px-4 pb-5">
+    <div className="mx-auto w-full max-w-3xl shrink-0 px-4 pb-5">
       {connectionError && <p role="status" className="mb-2 text-sm text-muted">连接中断，正在重连…</p>}
       {(error || current?.error) && <p role="alert" className="mb-2 text-sm text-danger">{error || current?.error}</p>}
       {sourcesReady && !interview && !open && <div className="mb-3 space-y-2">
@@ -239,16 +268,16 @@ export function ProjectChat({ path, sourcesReady, reasoningEffort, onReasoningEf
         <div className="flex flex-wrap gap-2">
           {coachActions.map(item => <button key={item.mode} type="button"
             className="rounded-lg border border-border px-3 py-2 text-sm disabled:opacity-50"
-            disabled={Boolean(action) || !view} onClick={() => void send(item.content, item.mode)}>
+            disabled={Boolean(action) || !ready} onClick={() => void send(item.content, item.mode)}>
             {item.label}
           </button>)}
         </div>
       </div>}
-      <form className="flex flex-col gap-2 rounded-3xl border border-border bg-surface p-3 shadow-apple"
+      <form className="chat-glass flex flex-col gap-2 rounded-apple-lg border border-border p-3 focus-within:border-accent/40"
         onSubmit={event => { event.preventDefault(); void send(message, 'auto'); }}>
         <textarea rows={2} aria-label="项目消息"
           placeholder={canResume ? '输入“继续”以恢复本轮…' : interview ? '回答面试官…' : '给面试教练发消息…'}
-          className="w-full resize-none px-2 py-1 outline-none" value={message}
+          className="w-full resize-none px-2 py-1 outline-none placeholder:text-muted" value={message}
           maxLength={20000} disabled={isActive || Boolean(action)} onChange={event => setMessage(event.target.value)}
           onKeyDown={event => {
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
@@ -256,32 +285,26 @@ export function ProjectChat({ path, sourcesReady, reasoningEffort, onReasoningEf
               void send(message, 'auto');
             }
           }} />
-        <div className="flex items-center justify-end gap-2">
-          <label className="inline-flex items-center gap-2 rounded-lg bg-input px-3 py-1.5 text-sm text-muted focus-within:ring-2 focus-within:ring-accent/50">
-            思考强度
-            <select value={reasoningEffort} disabled={open || Boolean(action)}
-              className="cursor-pointer bg-transparent font-medium text-foreground outline-none disabled:cursor-default"
-              onChange={event => onReasoningEffortChange(event.target.value as ReasoningEffort)}>
-              {Object.entries(effortLabels).map(([value, label]) =>
-                <option key={value} value={value}>{label}</option>)}
-            </select>
-          </label>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Select label="思考强度" showLabel value={reasoningEffort} options={effortOptions}
+            disabled={open || Boolean(action)} className="rounded-full border-transparent bg-input text-sm font-medium"
+            onValueChange={value => { if (isReasoningEffort(value)) onReasoningEffortChange(value); }} />
           {canResume && !action && <VoiceResume onResume={text => void send(text, 'auto')} />}
           {open ? <button type="button" aria-label={canResume ? '恢复思考' : '暂停思考'}
             title={canResume ? '恢复思考' : '暂停思考'}
-            className="flex size-10 items-center justify-center rounded-full bg-accent text-white disabled:opacity-40"
+            className={composerAction}
             disabled={Boolean(action)} onClick={() => {
               if (canResume && isResume(message)) void send(message, 'auto');
               else control(canResume ? 'resume' : 'pause');
             }}>
             {canResume ? <Play size={16} fill="currentColor" /> : <Square size={14} fill="currentColor" />}
           </button> : <button type="submit" aria-label="发送" title="发送"
-            className="flex size-10 items-center justify-center rounded-full bg-accent text-white disabled:opacity-40"
-            disabled={!view || !message.trim() || Boolean(action)}><ArrowUp size={20} /></button>}
+            className={composerAction}
+            disabled={!ready || !message.trim() || Boolean(action)}><ArrowUp size={20} /></button>}
         </div>
       </form>
     </div>
-  </>;
+  </div>;
 }
 
 const eventLabels: Record<string, string> = {
@@ -315,7 +338,7 @@ export function SessionLog({ path, onClose }: { path: string; onClose: () => voi
     void load(undefined, abort.signal);
     return () => abort.abort();
   }, [path]);
-  return <aside className="absolute inset-y-0 right-0 z-10 w-full max-w-md overflow-y-auto border-l border-border bg-surface p-4 shadow-apple">
+  return <aside className="project-drawer">
     <header className="mb-4 flex items-center justify-between">
       <h2 className="font-semibold">会话日志</h2>
       <div className="flex items-center gap-2">
@@ -329,7 +352,7 @@ export function SessionLog({ path, onClose }: { path: string; onClose: () => voi
     {loading && !events.length && <p role="status" className="text-sm text-muted">读取中…</p>}
     {!loading && !error && !events.length && <p className="text-sm text-muted">暂无记录。</p>}
     <div className="space-y-2">
-      {events.map(event => <details key={event.id} className="rounded-lg border border-border p-2 text-sm">
+      {events.map(event => <details key={event.id} className="rounded-apple border border-border p-2 text-sm">
         <summary className="cursor-pointer break-all">
           {eventLabels[event.kind] ?? event.kind}
           {typeof event.data.tool === 'string' && ' · ' + event.data.tool}

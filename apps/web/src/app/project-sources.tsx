@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { Select } from '@/components/ui/select';
 import { jsonFetch } from '@/lib/api';
 
 type Choice = { id: number; title: string | null };
@@ -60,15 +61,16 @@ export function ProjectSources({ base, pending, onSaved }: {
     setJobDraft(undefined);
     onSaved();
   }
-  const btn = 'rounded-lg border border-border px-3 py-1 disabled:opacity-50';
-  return <section className="space-y-3 rounded-xl border border-border p-4">
+  const btn = 'rounded-apple border border-border px-3 py-1 disabled:opacity-50';
+  const textarea = 'block min-h-32 w-full rounded-apple border border-border p-2';
+  return <section className="space-y-3 rounded-apple border border-border p-4">
     <h3 className="font-semibold">目标岗位与简历</h3>
     {sources && <fieldset disabled={busy || pending} className="space-y-3">
       <button className={btn} onClick={() => setJobDraft({ title: '', raw_text: '' })}>添加岗位</button>
       {jobDraft && <div className="space-y-2">
         <input className={btn} aria-label="岗位名称" placeholder="岗位名称" value={jobDraft.title ?? ''}
           maxLength={255} onChange={e => setJobDraft({ ...jobDraft, title: e.target.value })} />
-        <textarea className="block min-h-32 w-full border p-2" aria-label="岗位说明" placeholder="粘贴岗位说明"
+        <textarea className={textarea} aria-label="岗位说明" placeholder="粘贴岗位说明"
           value={jobDraft.raw_text} onChange={e => setJobDraft({ ...jobDraft, raw_text: e.target.value })} />
         <button className={btn} disabled={!jobDraft.title?.trim() || !jobDraft.raw_text.trim()}
           onClick={() => void action(saveJob)}>保存岗位</button>
@@ -83,7 +85,7 @@ export function ProjectSources({ base, pending, onSaved }: {
           <button className={btn} onClick={() => void action(async () =>
             setJobDraft(await jsonFetch<Job>(base + '/jobs/' + job.id)))}>编辑共用岗位</button>
           {target && <>
-            <label>面试日期 <input type="date" value={target.interview_date ?? ''} onChange={e =>
+            <label>面试日期 <input type="date" className={btn} value={target.interview_date ?? ''} onChange={e =>
               change({ ...sources, targets: sources.targets.map(t => t === target ? { ...t, interview_date: e.target.value || null } : t) })} /></label>
             <label><input type="checkbox" checked={target.priority} onChange={e =>
               change({ ...sources, targets: sources.targets.map(t => ({ ...t, priority: t === target && e.target.checked })) })} /> 优先准备</label>
@@ -91,10 +93,19 @@ export function ProjectSources({ base, pending, onSaved }: {
         </li>;
       })}</ul>
       <div className="flex flex-wrap items-center gap-2">
-        <label>简历 <select value={sources.resume_id ?? ''} onChange={e => {
-          change({ ...sources, resume_id: Number(e.target.value) || null }); setEditor(undefined);
-        }}><option value="">暂不选用</option>{sources.resumes.map(r =>
-          <option key={r.id} value={r.id}>{r.title || '简历 #' + r.id}</option>)}</select></label>
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="shrink-0">简历</span>
+          <Select label="简历" value={sources.resume_id == null ? 'none' : String(sources.resume_id)}
+            disabled={busy || pending} className="py-1"
+            options={[
+              { value: 'none', label: '暂不选用' },
+              ...sources.resumes.map(r => ({ value: String(r.id), label: r.title || '简历 #' + r.id })),
+            ]}
+            onValueChange={value => {
+              change({ ...sources, resume_id: Number(value) || null });
+              setEditor(undefined);
+            }} />
+        </div>
         <button className={btn} onClick={() => setEditor({ title: '', content: '' })}>新增简历</button>
         {sources.resume_id && <button className={btn} onClick={() => void action(async () =>
           setEditor(await jsonFetch<Resume>(base + '/resumes/' + sources.resume_id)))}>编辑共用简历</button>}
@@ -102,7 +113,7 @@ export function ProjectSources({ base, pending, onSaved }: {
       {editor && <div className="space-y-2">
         <input className={btn} placeholder="简历名称" aria-label="简历名称" value={editor.title ?? ''}
           onChange={e => setEditor({ ...editor, title: e.target.value })} />
-        <textarea className="block min-h-32 w-full border p-2" aria-label="简历原文" placeholder="粘贴简历原文"
+        <textarea className={textarea} aria-label="简历原文" placeholder="粘贴简历原文"
           value={editor.content} onChange={e => setEditor({ ...editor, content: e.target.value })} />
         <button className={btn} disabled={!editor.title?.trim() || !editor.content.trim()}
           onClick={() => void action(saveResume)}>保存简历</button>
