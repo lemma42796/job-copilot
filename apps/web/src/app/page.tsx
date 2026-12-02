@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowUp, FolderOpen, SquarePen, X } from 'lucide-react';
 import { jsonFetch } from '@/lib/api';
+import { getStoredSession } from '@/lib/auth';
 
 import { ImportNote, PracticeHistory } from './legacy-records';
 import { ProjectSources } from './project-sources';
@@ -13,8 +14,13 @@ const indexLabels = { pending: '等待索引', building: '正在建立索引', r
 type IndexStatus = { version: number; index_state: keyof typeof indexLabels };
 type Document = Item & IndexStatus & { content: string };
 type Message = { id: number; role: string; content: string; interview_id?: string; interview_action?: string };
-const reasoningEffortLabels = { none: '关闭', low: '低', medium: '中', xhigh: '极高' } as const;
+const reasoningEffortLabels = { low: '低', medium: '中', xhigh: '极高' } as const;
 type ReasoningEffort = keyof typeof reasoningEffortLabels;
+
+function reasoningEffortStorageKey() {
+  const email = getStoredSession()?.email?.trim().toLowerCase();
+  return email ? `jobcopilot.reasoning-effort:${email}` : 'jobcopilot.reasoning-effort';
+}
 
 const field = 'rounded-lg border border-border px-3 py-2';
 const button = 'rounded-lg bg-accent px-3 py-2 text-white disabled:opacity-50';
@@ -244,6 +250,24 @@ export default function HomePage() {
   const [adding, setAdding] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('medium');
   useEffect(() => { setSlot(document.getElementById('project-list-slot')); }, []);
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(reasoningEffortStorageKey());
+      if (saved && Object.prototype.hasOwnProperty.call(reasoningEffortLabels, saved)) {
+        setReasoningEffort(saved as ReasoningEffort);
+      }
+    } catch {
+      // 浏览器禁用本地存储时保留默认值。
+    }
+  }, []);
+  function changeReasoningEffort(effort: ReasoningEffort) {
+    setReasoningEffort(effort);
+    try {
+      window.localStorage.setItem(reasoningEffortStorageKey(), effort);
+    } catch {
+      // 浏览器禁用本地存储时，本次仍可切换档位。
+    }
+  }
   const projects = useResource<Item[]>('/api/projects');
   const [selected, select] = useState<number>();
   const [name, setName] = useState('');
@@ -293,7 +317,7 @@ export default function HomePage() {
         {(error || projects.error) && <p role="alert">{error || projects.error}</p>}
       </section>, slot)}
       {current ? <Workspace key={current.id} project={current} reasoningEffort={reasoningEffort}
-        onReasoningEffortChange={setReasoningEffort} /> :
+        onReasoningEffortChange={changeReasoningEffort} /> :
         <div className="mx-auto flex h-full max-w-sm flex-col justify-center gap-4 p-5">
           <h1 className="text-xl font-semibold">{projects.data ? '创建第一个面试项目' : '正在读取项目…'}</h1>
           {projects.data && <>{createForm}<PracticeHistory /></>}
