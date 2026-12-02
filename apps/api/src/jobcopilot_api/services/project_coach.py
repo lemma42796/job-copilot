@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from jobcopilot_api.infra.project_text_pool import ProjectTextPool
 from jobcopilot_api.infra.prompts import LoadedPrompt
 from jobcopilot_api.llm.tiers import ReasoningEffort, Tier
 from jobcopilot_api.project_memory import PLAN_TEMPLATES, PROGRESS_NAME, PROGRESS_TEMPLATE
@@ -72,7 +73,8 @@ def apply_edits(edits, mode, versions, originals, writable, templates):
 
 async def coach(db: AsyncSession, run: TurnRun, message: str,
                 mode: CoachMode, prompt: LoadedPrompt, *,
-                reasoning_effort: ReasoningEffort | None = None, images: list[str] | None = None):
+                reasoning_effort: ReasoningEffort | None = None, images: list[str] | None = None,
+                text_pool: ProjectTextPool | None = None):
     project, owner = run.project_id, run.owner
     state = (await rows(db, """SELECT name, revision, targets, resume_id FROM coach_projects
         WHERE id=:p AND user_id=:u""", p=project, u=owner))[0]
@@ -191,10 +193,10 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
                 lambda q: project_search.list_files(db, project, owner, q, revision=state["revision"])))
         if decision.search_notes:
             requests.append(("search_notes", decision.search_notes,
-                lambda q: project_search.search_notes(db, project, owner, q)))
+                lambda q: project_search.search_notes(db, project, owner, q, text_pool=text_pool)))
         if decision.semantic_search:
             requests.append(("semantic_search", decision.semantic_search,
-                lambda q: project_vectors.semantic_search(db, project, owner, q)))
+                lambda q: project_vectors.semantic_search(db, project, owner, q, text_pool=text_pool)))
 
         if (decision.reply.strip() or decision.save_jobs) and all(tool_key(name, req) in seen_tools for name, req, _ in requests):
             try:

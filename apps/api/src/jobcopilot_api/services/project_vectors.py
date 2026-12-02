@@ -1,10 +1,12 @@
 """在当前文档版本中为明确的语义检索范围补齐向量。"""
 import json
 
+from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from jobcopilot_api.infra.embedder import get_embedder
+from jobcopilot_api.infra.project_text_pool import PROJECT_TEXT_POOL_MIN_CHARS, ProjectTextPool
 from jobcopilot_api.llm.breaker import UpstreamCircuitOpenError
 from jobcopilot_api.llm.embedders import embed_cost_for
 from jobcopilot_api.llm.errors import LLMError
@@ -14,6 +16,7 @@ from jobcopilot_api.services.project_search import (
     OWNED_DOCUMENTS,
     SemanticSearch,
     check_owner,
+    find_document_sections,
     find_sections,
 )
 from jobcopilot_api.services.query_embedding_cache import (
@@ -22,17 +25,40 @@ from jobcopilot_api.services.query_embedding_cache import (
 )
 
 
-async def semantic_search(db: AsyncSession, project: int, owner: int, req: SemanticSearch) -> dict:
+def _prepare_search_chunks(source: str, heading: str | None) -> tuple[dict[str, str], dict | None]:
+    prefix = ()
+    if heading:
+        sections = find_sections(source, heading)
+        if len(sections) != 1:
+            return {}, {"status": "section_not_found" if not sections else "ambiguous_section",
+                        "headings": [" / ".join(s.path) for s in sections], "matches": []}
+        section = sections[0]
+        source = source[section.start:section.end]
+        prefix = section.path[:-1]
+
+    # 相同原文片段共享向量，全文与小节请求可以复用同一版本已建立的结果。
+    chunks = {}
+    for part in split_markdown([], source):
+        for start in range(0, len(part.content), 2000):
+            chunks.setdefault(part.content[start:start + 2000], " / ".join((*prefix, *part.heading_path)))
+    return chunks, None
+
+
+async def semantic_search(
+    db: AsyncSession, project: int, owner: int, req: SemanticSearch, *, text_pool: ProjectTextPool | None = None,
+) -> dict:
     await check_owner(db, project, owner)
     args = {"project": project, "owner": owner, "name": req.name}
     if not req.name:
         if not req.heading:
             return {"status": "scope_required", "matches": []}
-        documents = await db.execute(text("SELECT d.name,d.content " + OWNED_DOCUMENTS), args)
+        result = await db.execute(text("SELECT d.name,d.content " + OWNED_DOCUMENTS), args)
+        documents = result.mappings().all()
+        sections_by_doc = await find_document_sections(db, documents, req.heading, text_pool=text_pool)
         candidates = [
             {"name": doc["name"], "heading": " / ".join(section.path)}
-            for doc in documents.mappings()
-            for section in find_sections(doc["content"], req.heading)
+            for doc, sections in zip(documents, sections_by_doc, strict=True)
+            for section in sections
         ]
         if len(candidates) != 1:
             return {"status": "ambiguous_section" if candidates else "section_not_found",
@@ -43,26 +69,24 @@ async def semantic_search(db: AsyncSession, project: int, owner: int, req: Seman
     if doc is None:
         return {"status": "file_not_found", "matches": []}
 
+    args.update(doc=doc["id"], version=doc["version"])
     source = doc["content"]
-    prefix = ()
-    if req.heading:
-        sections = find_sections(source, req.heading)
-        if len(sections) != 1:
-            return {"status": "section_not_found" if not sections else "ambiguous_section",
-                    "headings": [" / ".join(s.path) for s in sections], "matches": []}
-        section = sections[0]
-        source = source[section.start:section.end]
-        prefix = section.path[:-1]
-
-    # 相同原文片段共享向量，全文与小节请求可以复用同一版本已建立的结果。
-    chunks = {}
-    for part in split_markdown([], source):
-        for start in range(0, len(part.content), 2000):
-            chunks.setdefault(part.content[start:start + 2000], " / ".join((*prefix, *part.heading_path)))
+    if text_pool is not None and len(source) >= PROJECT_TEXT_POOL_MIN_CHARS:
+        # 拆分期间释放行锁，使用结果前重新锁定原版本。
+        await db.commit()
+        chunks, error = await text_pool.run(_prepare_search_chunks, source, req.heading)
+        unchanged = await db.scalar(text("SELECT d.id " + OWNED_DOCUMENTS + """
+            AND d.id=:doc AND d.name=:name AND d.version=:version FOR SHARE OF d
+        """), args)
+        if unchanged is None:
+            raise HTTPException(409, "项目资料已更新，请重新发送")
+    else:
+        chunks, error = _prepare_search_chunks(source, req.heading)
+    if error is not None:
+        return error
     if not chunks:
         return {"status": "empty_scope", "matches": []}
 
-    args.update(doc=doc["id"], version=doc["version"])
     # 同一账号的入队请求串行做余额预估，避免不同项目同时承诺同一余额。
     await db.execute(text("""
         SELECT pg_advisory_xact_lock(hashtextextended('coach-embedding:' || CAST(:owner AS text), 0))
