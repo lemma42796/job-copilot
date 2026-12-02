@@ -10,8 +10,7 @@ config(docs/TECH_DESIGN.md):
 错误 + retry(LLMTimeoutError / LLMUpstreamError exp backoff 3 次)由
 DashscopeEmbedder 兜底。
 
-调用方:workers/embed_worker(笔记入库后异步补)+ services/search_service
-(hybrid_search 算 query 向量)。
+项目索引 Worker 和查询向量缓存共用此入口。
 """
 
 from __future__ import annotations
@@ -27,7 +26,7 @@ from jobcopilot_api.llm.errors import LLMUpstreamError
 from jobcopilot_api.llm.usage import FEATURE_EMBEDDING, record_usage
 from jobcopilot_api.services import billing_service
 
-# 落 note_chunks.embed_version 用;agent 内部规则升级时 bump
+# 查询向量缓存的版本键
 EMBED_VERSION = "v1"
 
 

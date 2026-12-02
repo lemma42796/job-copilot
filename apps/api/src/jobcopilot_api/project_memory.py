@@ -23,3 +23,11 @@ PROJECT_GUIDE_V1 = """# 项目文档使用规则
 ## 项目专属要求
 
 """
+
+
+PLAN_TEMPLATES = {
+    "岗位要求.md": "# 岗位要求\n\n## 目标岗位\n\n## 岗位要求\n",
+    "学习计划.md": "# 学习计划\n\n## 学习目标\n\n## 练习安排\n",
+}
+PROGRESS_NAME = "学习进度.md"
+PROGRESS_TEMPLATE = "# 学习进度\n\n## 已完成\n\n## 下一题\n\n## 待复习\n"

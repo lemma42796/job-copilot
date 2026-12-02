@@ -10,8 +10,7 @@
 token 估算不引外部 tokenizer 库:CJK char ≈ 1 token,ASCII char ≈ 1/4 token。
 偏多估算(留余量),qwen 实际 tokenizer 跑出来一般略低,不影响"超阈值才拆"决策。
 
-数据流(docs/TECH_DESIGN.md):chunker 只切 chunks + 落 content + content_tsv,
-embedding 留 NULL;workers/embed_worker 异步补 embedding。
+项目向量化和笔记导入共用 Markdown 切片逻辑。
 """
 
 from __future__ import annotations
@@ -237,8 +236,7 @@ async def rechunk_note(
 ) -> int:
     """笔记内容更新 / 新建后重新切片。
 
-    DELETE + INSERT 同事务:旧 chunks 全删,新 chunks 入库,embedding 留 NULL
-    给 embed_worker 异步补。返回 chunk 数。
+    DELETE + INSERT 同事务，返回写入的片段数。
 
     note 不存在或不属于该用户 → ValueError(service 层包装成 note_not_found)。
     chunks 继承 note 的 `user_id`,让召回侧能只用 note_chunks 一张表做归属过滤。
@@ -276,35 +274,3 @@ async def rechunk_note(
 
     await session.flush()
     return len(parsed)
-
-
-async def get_chunks_for_node(
-    session: AsyncSession,
-    folder_path: list[str],
-    heading_path: list[str] | None,
-    limit: int = 30,
-    *,
-    user_id: int,
-) -> list[NoteChunk]:
-    """节点 prefix 命中 chunks(docs/TECH_DESIGN.md 出题前剪枝)。
-
-    folder_path / heading_path 都按"前缀匹配":chunks 的 folder_path 必须以
-    入参 folder_path 开头(数组切片对比);heading_path 同。
-
-    limit:超出走 hybrid_search_in_node(M1 后段填实);本函数只做朴素 prefix
-    过滤 + ORDER BY (note_id, chunk_index) LIMIT。
-
-    M1 简化:不算 chunk count 是否 < 5(insufficient_chunks),由调用方
-    quiz_service 自己判。
-    """
-    stmt = select(NoteChunk).where(
-        NoteChunk.user_id == user_id,
-        NoteChunk.folder_path[1 : len(folder_path)] == folder_path,
-    )
-    if heading_path:
-        stmt = stmt.where(
-            NoteChunk.heading_path[1 : len(heading_path)] == heading_path
-        )
-    stmt = stmt.order_by(NoteChunk.note_id, NoteChunk.chunk_index).limit(limit)
-    result = await session.execute(stmt)
-    return list(result.scalars().all())

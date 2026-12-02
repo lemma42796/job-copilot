@@ -9,8 +9,8 @@ type Sources = { jobs: Choice[]; resumes: Choice[]; resume_id: number | null; ta
 type Job = { id?: number; title: string; raw_text: string; updated_at?: string };
 type Resume = { id?: number; title: string; content: string; updated_at?: string };
 
-export function ProjectSources({ base, pending, plan }: {
-  base: string; pending: boolean; plan: () => Promise<void>;
+export function ProjectSources({ base, pending, onSaved }: {
+  base: string; pending: boolean; onSaved: () => void;
 }) {
   const [sources, setSources] = useState<Sources>();
   const [jobDraft, setJobDraft] = useState<Job>();
@@ -35,12 +35,12 @@ export function ProjectSources({ base, pending, plan }: {
     try { await fn(); } catch (err) { setError(String(err)); }
     finally { setBusy(false); }
   }
-  async function save(generate: boolean) {
+  async function save() {
     if (!sources) return;
     await jsonFetch(base + '/sources', { method: 'PUT',
       body: JSON.stringify({ targets: sources.targets, resume_id: sources.resume_id }) });
     setStatus('选择已保存');
-    if (generate) await plan();
+    onSaved();
   }
   async function saveResume() {
     if (!sources || !editor) return;
@@ -58,6 +58,7 @@ export function ProjectSources({ base, pending, plan }: {
       targets: jobDraft.id ? sources.targets : [...sources.targets,
         { jd_id: saved.id, interview_date: null, priority: false }] });
     setJobDraft(undefined);
+    onSaved();
   }
   const btn = 'rounded-lg border border-border px-3 py-1 disabled:opacity-50';
   return <section className="space-y-3 rounded-xl border border-border p-4">
@@ -108,9 +109,7 @@ export function ProjectSources({ base, pending, plan }: {
         <button className={btn} onClick={() => setEditor(undefined)}>取消</button>
       </div>}
       <div className="flex flex-wrap items-center gap-2">
-        <button className={btn} disabled={!!editor} onClick={() => void action(() => save(false))}>保存选择</button>
-        <button className={btn} disabled={!!editor || !sources.targets.length}
-          onClick={() => void action(() => save(true))}>生成或更新学习计划</button>
+        <button className={btn} disabled={!!editor} onClick={() => void action(save)}>保存选择</button>
         <span className="text-sm text-muted">{status}</span>
       </div>
     </fieldset>}

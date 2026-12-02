@@ -2,7 +2,7 @@
 
 职责(docs/TECH_DESIGN.md):
 - service 层做业务编排 + 事务 + 数据库读写,调 chunk_service 切片
-- **不**直接调 LLM(embedding 由 workers/embed_worker 异步补)
+- 保存原文和片段供岗位资料匹配使用
 
 唯一约束:`(user_id, folder_path, title) WHERE deleted_at IS NULL` 由 alembic
 0025 `uq_notes_user_folder_title` 保证(0016 建的是不带 user_id 的版本,P0

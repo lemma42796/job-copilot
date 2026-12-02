@@ -1,9 +1,4 @@
 // P8:只压不碰 LLM 的在线接口。
-//
-// 这是 P3 的验收脚本。改造前四个长任务接口会长时间占住 worker,连带把
-// 同进程的只读接口拖慢;改造后长任务只写一行 job 就返回,这些接口的 p95
-// 不应该随长任务并发上升而劣化。跑法:先起 long_tasks.js 制造背景负载,
-// 再跑本脚本对比 p95。
 import http from 'k6/http';
 import { check, group, sleep } from 'k6';
 import { Trend } from 'k6/metrics';
@@ -40,7 +35,6 @@ export default function (data) {
       '/auth/me',
       '/billing/balance',
       '/notes/tree',
-      '/quiz/sessions?limit=20',
       '/jds?limit=20',
       '/jd-analyses?limit=20',
     ];

@@ -12,8 +12,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from jobcopilot_api.infra.auth import CurrentUserId
 from jobcopilot_api.infra.db import get_session
 from jobcopilot_api.llm.tiers import ReasoningEffort
-from jobcopilot_api.project_memory import PROJECT_GUIDE_V1
-from jobcopilot_api.services import project_coach, project_interview, project_search
+from jobcopilot_api.project_memory import PLAN_TEMPLATES, PROGRESS_NAME, PROJECT_GUIDE_V1
+from jobcopilot_api.services import project_coach, project_interview, project_vectors
+from jobcopilot_api.services.project_search import SemanticSearch
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 Session = Annotated[AsyncSession, Depends(get_session)]
@@ -40,12 +41,7 @@ class MessageInput(BaseModel):
     content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20000)]
 
 
-MEMORY = {
-    "AGENTS.md": PROJECT_GUIDE_V1,
-    "岗位要求.md": "# 岗位要求\n\n## 目标岗位\n\n## 岗位要求\n",
-    "学习计划.md": "# 学习计划\n\n## 学习目标\n\n## 练习安排\n",
-    "学习进度.md": "# 学习进度\n\n## 已完成\n\n## 下一题\n\n## 待复习\n",
-}
+MEMORY_NAMES = {"AGENTS.md", PROGRESS_NAME, *PLAN_TEMPLATES}
 
 
 async def owned_project(project_id: int, user_id: CurrentUserId, session: Session) -> int:
@@ -73,9 +69,10 @@ async def create_project(payload: ProjectInput, session: Session, user_id: Curre
     project_id = await session.scalar(text(
         "INSERT INTO coach_projects(user_id, name) VALUES (:owner, :name) RETURNING id"
     ), {"owner": user_id, "name": payload.name})
-    await session.execute(text(
-        "INSERT INTO coach_documents(project_id, name, content, coach_memory) VALUES (:project, :name, :content,true)"
-    ), [{"project": project_id, "name": name, "content": content} for name, content in MEMORY.items()])
+    await session.execute(text("""
+        INSERT INTO coach_documents(project_id,name,content,coach_memory)
+        VALUES (:project,'AGENTS.md',:content,true)
+    """), {"project": project_id, "content": PROJECT_GUIDE_V1})
     await session.commit()
     return {"id": project_id, "name": payload.name}
 
@@ -88,20 +85,31 @@ async def documents(project: Project, session: Session):
     return rows.mappings().all()
 
 
-@router.get("/{project_id}/documents/{doc_id}")
-async def read_document(doc_id: int, project: Project, session: Session):
-    row = (await session.execute(text(
-        """SELECT d.id,d.name,d.content,d.version,t.state AS index_state
-        FROM coach_documents d JOIN coach_index_tasks t ON t.document_id=d.id AND t.version=d.version
-        WHERE d.project_id=:project AND d.id=:id"""
-    ), {"project": project, "id": doc_id})).mappings().one_or_none()
+async def document_data(doc_id: int, project: int, session: AsyncSession, *, include_content=True):
+    columns = "d.id,d.name,d.content,d.version" if include_content else "d.version"
+    row = (await session.execute(text(f"""
+        SELECT {columns},
+            CASE WHEN t.state IS NULL THEN 'unindexed'
+                 WHEN t.state='ready' AND NOT t.whole_document THEN 'partial'
+                 ELSE t.state END AS index_state
+        FROM coach_documents d LEFT JOIN coach_index_tasks t
+            ON t.document_id=d.id AND t.version=d.version
+        WHERE d.project_id=:project AND d.id=:id
+    """), {"project": project, "id": doc_id})).mappings().one_or_none()
     if row is None:
         raise HTTPException(404, "找不到文件")
     return dict(row)
 
 
+@router.get("/{project_id}/documents/{doc_id}")
+async def read_document(doc_id: int, project: Project, session: Session):
+    return await document_data(doc_id, project, session)
+
+
 @router.post("/{project_id}/documents", status_code=201)
 async def create_document(payload: DocumentInput, project: Project, session: Session):
+    if payload.name in MEMORY_NAMES:
+        raise HTTPException(409, "该文件名用于项目记忆，请换个文件名上传")
     await session.execute(text("UPDATE coach_projects SET revision=revision+1 WHERE id=:p"), {"p": project})
     row = (await session.execute(text("""
         INSERT INTO coach_documents(project_id, name, content) VALUES (:project, :name, :content)
@@ -145,33 +153,13 @@ async def edit_document(doc_id: int, payload: EditInput, project: Project, sessi
 
 @router.get("/{project_id}/documents/{doc_id}/index")
 async def document_index(doc_id: int, project: Project, session: Session):
-    row = (await session.execute(text("""SELECT d.version,t.state AS index_state
-        FROM coach_documents d JOIN coach_index_tasks t ON t.document_id=d.id AND t.version=d.version
-        WHERE d.id=:doc AND d.project_id=:p"""), {"doc": doc_id, "p": project})).mappings().first()
-    if row is None:
-        raise HTTPException(404, "找不到文件")
-    return dict(row)
-
-
-@router.post("/{project_id}/documents/{doc_id}/index")
-async def retry_index(doc_id: int, project: Project, session: Session):
-    await session.execute(text("""UPDATE coach_index_tasks t SET attempts=0,available_at=now(),
-        published=false,state=CASE WHEN EXISTS (SELECT 1 FROM coach_index_chunks c
-        WHERE c.task_id=t.id) THEN 'building' ELSE 'pending' END
-        FROM coach_documents d WHERE d.id=:doc AND d.project_id=:p AND t.document_id=d.id
-        AND t.version=d.version AND t.state='failed'"""), {"doc": doc_id, "p": project})
-    status = await document_index(doc_id, project, session)
-    await session.commit()
-    return status
-
-
-class SearchInput(BaseModel):
-    query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+    row = await document_data(doc_id, project, session, include_content=False)
+    return {"version": row["version"], "index_state": row["index_state"]}
 
 
 @router.post("/{project_id}/search")
-async def search_documents(payload: SearchInput, project: Project, session: Session, user_id: CurrentUserId):
-    return await project_search.semantic_search(session, project, user_id, payload.query)
+async def search_documents(payload: SemanticSearch, project: Project, session: Session, user_id: CurrentUserId):
+    return await project_vectors.semantic_search(session, project, user_id, payload)
 
 
 @router.get("/{project_id}/messages")
@@ -210,7 +198,7 @@ class ResumeInput(BaseModel):
 
 class TurnInput(MessageInput):
     turn_id: UUID
-    mode: Literal["auto", "plan", "chat", "start", "answer", "finish"] = "chat"
+    mode: Literal["auto", "plan", "chat", "resume", "start", "answer", "finish"] = "chat"
     interview_id: UUID | None = None
     reply_to: int | None = None
     reasoning_effort: ReasoningEffort | None = None
@@ -264,8 +252,12 @@ async def edit_job_description(job_id: int, payload: JobDescriptionEdit, project
 
 @router.get("/{project_id}/sources")
 async def project_sources(project: Project, session: Session, user_id: CurrentUserId):
-    state = (await project_coach.rows(session, """SELECT resume_id, targets FROM coach_projects
-        WHERE id=:p""", p=project))[0]
+    state = (await project_coach.rows(session, """
+        SELECT resume_id,targets,EXISTS (
+            SELECT 1 FROM coach_documents WHERE project_id=:p AND NOT coach_memory
+                AND content ~ '[^[:space:]]'
+        ) AS has_notes FROM coach_projects WHERE id=:p
+    """, p=project))[0]
     for key, table in [("jobs", "jds"), ("resumes", "resumes")]:
         state[key] = await project_coach.rows(session,
             f"SELECT id, title FROM {table} WHERE user_id=:u AND deleted_at IS NULL ORDER BY id DESC",
@@ -324,6 +316,9 @@ async def update_resume(resume_id: int, payload: ResumeInput, project: Project,
          "stamp": payload.updated_at})
     if saved is None:
         raise HTTPException(409, "简历已更新，请重新打开")
+    await session.execute(text("""
+        UPDATE coach_projects SET revision=revision+1 WHERE user_id=:u AND resume_id=:id
+    """), {"u": user_id, "id": resume_id})
     await session.commit()
     return {"id": saved, "title": payload.title}
 
@@ -340,7 +335,7 @@ async def coach_turn(payload: TurnInput, project: Project, session: Session, use
     if payload.mode in ("start", "answer", "finish"):
         prompt = request.app.state.prompt_versions[("project_coach", "v1.2.0")]
         return await project_interview.run(session, project, user_id, payload, prompt)
-    prompt = request.app.state.prompt_versions[("project_coach", "v1.1.1")]
+    prompt = request.app.state.prompt_versions[("project_coach", "v1.3.0")]
     for attempt in range(2):
         try:
             return await project_coach.coach(session, project, user_id, payload.turn_id,

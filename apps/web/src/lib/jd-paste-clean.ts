@@ -24,13 +24,13 @@ export function stripBossTagsBlock(raw: string): PasteCleanResult {
   const lines = raw.split('\n');
 
   let i = 0;
-  while (i < lines.length && lines[i].trim() === '') i++;
+  while (lines[i]?.trim() === '') i++;
   const blockStart = i;
 
   const tokens: string[] = [];
   while (i < lines.length) {
-    const t = lines[i].trim();
-    if (t === '') break;
+    const t = lines[i]?.trim();
+    if (!t) break;
     if (t.length > 8) break;
     if (FORBIDDEN_CHARS.test(t)) break;
     tokens.push(t);
@@ -41,7 +41,7 @@ export function stripBossTagsBlock(raw: string): PasteCleanResult {
   if (blockEnd - blockStart < 2) {
     return { cleaned: raw, strippedLines: 0, strippedTokens: [] };
   }
-  if (blockEnd >= lines.length || lines[blockEnd].trim() !== '') {
+  if (lines[blockEnd]?.trim() !== '') {
     return { cleaned: raw, strippedLines: 0, strippedTokens: [] };
   }
 

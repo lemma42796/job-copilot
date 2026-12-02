@@ -6,14 +6,24 @@ import { ArrowUp, FolderOpen, SquarePen, X } from 'lucide-react';
 import { jsonFetch } from '@/lib/api';
 import { getStoredSession } from '@/lib/auth';
 
-import { ImportNote, PracticeHistory } from './legacy-records';
+import { ImportNote } from './import-note';
 import { ProjectSources } from './project-sources';
 
 type Item = { id: number; name: string };
-const indexLabels = { pending: '等待索引', building: '正在建立索引', ready: '可语义搜索', failed: '索引失败' };
+const indexLabels = {
+  unindexed: '尚未向量化', pending: '等待向量化', building: '正在向量化',
+  partial: '部分章节可语义搜索', ready: '可语义搜索', failed: '向量化失败',
+};
 type IndexStatus = { version: number; index_state: keyof typeof indexLabels };
 type Document = Item & IndexStatus & { content: string };
 type Message = { id: number; role: string; content: string; interview_id?: string; interview_action?: string };
+type SourcesStatus = { resume_id: number | null; targets: unknown[]; has_notes: boolean };
+type CoachMode = 'auto' | 'chat' | 'plan' | 'resume';
+const coachActions = [
+  { label: '简历分析', mode: 'resume', content: '请结合当前目标岗位分析我的简历。' },
+  { label: '备考咨询', mode: 'chat', content: '请结合我的岗位、简历和笔记，告诉我备考时应该优先关注哪些问题。' },
+  { label: '制定复习计划', mode: 'plan', content: '请根据当前岗位、简历和项目笔记，制定或更新复习计划。' },
+] as const;
 const reasoningEffortLabels = { low: '低', medium: '中', xhigh: '极高' } as const;
 type ReasoningEffort = keyof typeof reasoningEffortLabels;
 
@@ -39,7 +49,9 @@ function useResource<T>(path: string, generation = 0) {
   return { data, setData, error };
 }
 
-function Editor({ base, id, generation }: { base: string; id: number; generation: number }) {
+function Editor({ base, id, generation, onSaved }: {
+  base: string; id: number; generation: number; onSaved: () => void;
+}) {
   const path = base + '/documents/' + id;
   const { data, setData, error } = useResource<Document>(path, generation);
   const [draft, setDraft] = useState<string>();
@@ -50,7 +62,7 @@ function Editor({ base, id, generation }: { base: string; id: number; generation
   const version = data?.version;
   const state = data?.index_state;
   useEffect(() => {
-    if (!version || state === 'ready' || state === 'failed') return;
+    if (!version || (state !== 'pending' && state !== 'building')) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
@@ -63,7 +75,7 @@ function Editor({ base, id, generation }: { base: string; id: number; generation
         }
         setStatusError('');
         setData(current => current?.version === result.version ? { ...current, ...result } : current);
-        if (result.index_state === 'ready' || result.index_state === 'failed') return;
+        if (result.index_state !== 'pending' && result.index_state !== 'building') return;
       } catch (err) {
         if (!active) return;
         setStatusError(String(err));
@@ -73,12 +85,6 @@ function Editor({ base, id, generation }: { base: string; id: number; generation
     timer = setTimeout(poll, 2000);
     return () => { active = false; clearTimeout(timer); };
   }, [path, version, state, setData]);
-  async function retryIndex() {
-    try {
-      const result = await jsonFetch<IndexStatus>(path + '/index', { method: 'POST' });
-      setData(current => current?.version === result.version ? { ...current, ...result } : current);
-    } catch (err) { setStatusError(String(err)); }
-  }
   if (!data) return <p role="status">{error || '读取中…'}</p>;
   const changed = draft !== undefined && draft !== data.content;
   async function save() {
@@ -89,7 +95,8 @@ function Editor({ base, id, generation }: { base: string; id: number; generation
       const { version } = await jsonFetch<{ version: number }>(path, {
         method: 'PUT', body: JSON.stringify({ content: draft, version: draftVersion.current ?? data.version }),
       });
-      setData({ ...data, version, content: draft, index_state: 'pending' });
+      setData({ ...data, version, content: draft, index_state: 'unindexed' });
+      onSaved();
       setStatusError('');
       draftVersion.current = undefined;
       setDraft(undefined);
@@ -103,7 +110,6 @@ function Editor({ base, id, generation }: { base: string; id: number; generation
     <div className="flex items-center gap-3">
       <button className={button} disabled={!changed || busy} onClick={save}>保存</button>
       <span className="text-sm text-muted">{changed ? '有未保存的修改' : '已保存'} · {indexLabels[data.index_state]}</span>
-      {data.index_state === 'failed' && <button className={field} onClick={retryIndex}>重试索引</button>}
     </div>
     {(failure || statusError) && <p role="alert">{failure || statusError}</p>}
   </section>;
@@ -117,6 +123,10 @@ function Workspace({ project, reasoningEffort, onReasoningEffortChange }: {
   const base = '/api/projects/' + project.id;
   const docs = useResource<Item[]>(base + '/documents');
   const messages = useResource<Message[]>(base + '/messages');
+  const [sourcesGeneration, refreshSources] = useState(0);
+  const sources = useResource<SourcesStatus>(base + '/sources', sourcesGeneration);
+  const sourcesReady = sources.data?.resume_id != null && sources.data.targets.length > 0 && sources.data.has_notes;
+  const sourcesSaved = () => refreshSources(n => n + 1);
   const [selected, select] = useState<number>();
   const [message, setMessage] = useState('');
   const [sending, setSending] = useState(false);
@@ -132,7 +142,7 @@ function Workspace({ project, reasoningEffort, onReasoningEffortChange }: {
   useEffect(() => {
     if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
   }, [messages.data, pendingMessage]);
-  async function send(content: string, mode: 'auto' | 'plan') {
+  async function send(content: string, mode: CoachMode) {
     if (!content.trim() || sending) return;
     setSending(true);
     setPendingMessage(content);
@@ -166,6 +176,7 @@ function Workspace({ project, reasoningEffort, onReasoningEffortChange }: {
       });
       docs.setData(items => [...(items ?? []), saved]);
       select(saved.id);
+      sourcesSaved();
     } catch (err) { setError(String(err)); }
     finally { setUploading(false); }
   }
@@ -192,7 +203,17 @@ function Workspace({ project, reasoningEffort, onReasoningEffortChange }: {
       </div>
     </div>
     <div className="mx-auto w-full max-w-3xl px-4 pb-5">
-      {(error || docs.error || messages.error) && <p role="alert" className="mb-2 text-sm text-danger">{error || docs.error || messages.error}</p>}
+      {(error || docs.error || messages.error || sources.error) && <p role="alert" className="mb-2 text-sm text-danger">{error || docs.error || messages.error || sources.error}</p>}
+      {sourcesReady && !active && <div className="mb-3 space-y-2">
+        <p className="text-sm text-muted">简历、岗位说明和笔记已准备好。想先做什么？</p>
+        <div className="flex flex-wrap gap-2">
+          {coachActions.map(action => <button key={action.mode} type="button"
+            className={field + ' text-sm disabled:opacity-50'} disabled={sending || !messages.data}
+            onClick={() => { setShowFiles(false); void send(action.content, action.mode); }}>
+            {action.label}
+          </button>)}
+        </div>
+      </div>}
       <form className="flex flex-col gap-2 rounded-3xl border border-border bg-surface p-3 shadow-apple"
         onSubmit={e => { e.preventDefault(); void send(message, 'auto'); }}>
         <textarea rows={2} aria-label="项目消息" placeholder={active ? '回答面试官…' : '给面试教练发消息…'}
@@ -222,13 +243,13 @@ function Workspace({ project, reasoningEffort, onReasoningEffortChange }: {
     <aside hidden={!showFiles} className="absolute inset-y-0 right-0 z-10 w-full max-w-md space-y-3 overflow-y-auto border-l border-border bg-surface p-4 shadow-apple">
       <button className="ml-auto block rounded-lg p-2 hover:bg-input" aria-label="关闭项目资料"
         onClick={() => setShowFiles(false)}><X size={18} /></button>
-      <ProjectSources base={base} pending={sending || !messages.data || !!active}
-        plan={() => send('请结合当前岗位、简历和项目笔记，生成或更新学习计划。', 'plan')} />
+      <ProjectSources base={base} pending={sending} onSaved={sourcesSaved} />
     <section className={panel}>
       <h3 className="font-semibold">项目资料与记忆</h3>
       <ImportNote base={base} onImport={saved => {
         docs.setData(items => [...(items ?? []), saved]);
         select(saved.id);
+        sourcesSaved();
       }} />
       <label className="block text-sm">上传 Markdown
         <input type="file" accept=".md" className="mt-1 block" disabled={!docs.data || uploading}
@@ -239,8 +260,7 @@ function Workspace({ project, reasoningEffort, onReasoningEffortChange }: {
           onClick={() => select(selected === d.id ? undefined : d.id)}>{d.name}</button>
       )}</div>
     </section>
-    {selected !== undefined && <Editor key={selected} base={base} id={selected} generation={generation} />}
-    <PracticeHistory />
+    {selected !== undefined && <Editor key={selected} base={base} id={selected} generation={generation} onSaved={sourcesSaved} />}
     </aside>
   </div>;
 }
@@ -320,7 +340,7 @@ export default function HomePage() {
         onReasoningEffortChange={changeReasoningEffort} /> :
         <div className="mx-auto flex h-full max-w-sm flex-col justify-center gap-4 p-5">
           <h1 className="text-xl font-semibold">{projects.data ? '创建第一个面试项目' : '正在读取项目…'}</h1>
-          {projects.data && <>{createForm}<PracticeHistory /></>}
+          {projects.data && createForm}
           {(error || projects.error) && <p role="alert">{error || projects.error}</p>}
         </div>}
   </div>;
