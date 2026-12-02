@@ -1,23 +1,25 @@
 ---
 title: API鉴权、异步任务与事件订阅
 owner: lemma42796
-last_updated: 2026-11-30
-purpose: 记录API鉴权、异步任务与事件订阅。
+last_updated: 2026-12-02
+purpose: 记录 API 鉴权、项目回合恢复与通用任务事件订阅。
 ---
 
 # API鉴权、异步任务与事件订阅
 
-服务入口包括健康检查、鉴权、任务、笔记、面试与 JD 分析。端点清单与字段以 router、Pydantic schema 和 OpenAPI 为准,本文不复制。统一约束:
+## 鉴权与接口契约
 
-- 普通端点使用 JSON;错误由全局 handler 转为 Problem+JSON。
-- 慢链路使用 `text/event-stream`。
-- SSE 失败也要发送 `error` 后再发送 `done {ok:false}`;正常链路以 `done {ok:true}` 收尾。
-- `started` 必须在资源落库并获得稳定 id 后发送。
-- 列表使用 cursor + limit;limit 上限由对应 schema / router 定义。
-- 除 `/v1/health` 与 `/api/auth/register` / `/api/auth/login` 外,所有端点需要 `Authorization: Bearer <token>`;`X-User-Id` 兜底只在 `JOBCOPILOT_ENV=dev` 下接受。
-- 会调用 LLM 的长任务返回 **202 + job_id**,进度经 `GET /api/jobs/{id}/stream` 订阅;订阅带 `after_seq` 支持断线续读。SSE 的 `error` / `done` 契约不变,只是事件源从进程内内存换成 `job_events` 表。
-- 待执行任务超过水位返回 503 + `Retry-After`;上游连续 429 触发熔断,同样是 503 + `Retry-After`,两者用响应体 `code` 区分。
+- 业务接口使用 `Authorization: Bearer <token>`。开发环境可用 `X-User-Id` 兜底。健康检查、注册和登录可匿名调用。
+- JSON 请求与响应字段以开发环境 `/v1/docs` 和 `/v1/openapi.json` 为准。HTTP 错误由全局处理器转为 Problem+JSON。
 
-## 投递与恢复
+## 项目对话回合
 
-任务先写入 jobs 表，再向 RabbitMQ 发布任务 ID。收到发布确认后记录 published_at，后台补发尚未确认的排队任务。worker 按消息 ID 领取 queued 任务。消息处理异常时有限退避；需要核查的消息先发往死信队列，再确认原消息。若进程在 running 期间中断，重投不会自动重跑已经开始的业务，避免再次调用模型或扣费。超期任务由回收器处理。
+- 提交回合返回 `202` 和回合状态。客户端用同一 `turn_id` 重试提交时，可以取回已存在的回合。单个会话同时只接受一个未结束的回合。
+- 前端轮询会话以获取回合状态和消息，从会话日志分页读取模型步骤、工具调用及结果。
+- 后台向 RabbitMQ 投递已保存的回合 ID。Worker 领取时获取数据库租约并续期。运行中丢失租约的回合进入可恢复状态。
+- 用户可以暂停或恢复回合。恢复沿用原回合及已经落库的模型响应和工具结果。资料在中断期间更新时，用户需要重新发送以采用最新版本。
+
+## 通用任务队列
+
+- 通用任务进度可轮询，也可通过 `/api/jobs/{id}/stream` 订阅 `job_events`。`after_seq` 支持断线续读。读完终态任务的已存事件后，订阅发送 `job_finished`。
+- `jobs` 先落库再发布任务 ID。发布未确认的排队任务支持补发。消费者按 ID 领取任务，任务处理异常时按队列配置有限退避或进入死信队列。已进入运行状态的通用任务不会因重投自动执行，超期由回收器处理。
