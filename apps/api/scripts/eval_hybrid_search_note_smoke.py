@@ -33,6 +33,9 @@ from jobcopilot_api.models.note_chunk import NoteChunk
 from jobcopilot_api.schemas.retrieval import PipelineResult, RetrievedChunk
 from jobcopilot_api.services.query_rewriter import query_weights, rewrite_query
 from jobcopilot_api.services.reranker import (
+    DEFAULT_MODEL as DEFAULT_RERANK_MODEL,
+)
+from jobcopilot_api.services.reranker import (
     QWEN3_RERANK_MAX_DOCUMENTS,
     rerank,
     reset_http_client,
@@ -3039,8 +3042,8 @@ async def main() -> None:
         choices=("provider", "provider_blend", "none"),
         default="provider",
         help=(
-            "provider calls qwen3-rerank and selects its order; "
-            "provider_blend calls qwen3-rerank then applies post-rerank "
+            f"provider calls {DEFAULT_RERANK_MODEL} and selects its order; "
+            f"provider_blend calls {DEFAULT_RERANK_MODEL} then applies post-rerank "
             "governance/blend; none selects the hybrid RRF order directly "
             "and records zero rerank cost."
         ),

@@ -30,13 +30,13 @@ from sqlalchemy import select
 
 from jobcopilot_api.agents.embedder.agent import EMBED_VERSION, embed_batch
 from jobcopilot_api.infra.db import get_sessionmaker
+from jobcopilot_api.llm.embedders import EMBED_BATCH_LIMIT
 from jobcopilot_api.models.note_chunk import NoteChunk
 from jobcopilot_api.settings import settings
 
 logger = logging.getLogger(__name__)
 
-# 跟百炼 EMBED_BATCH_LIMIT(10)对齐 — 单 batch 上限。
-BATCH_SIZE = 10
+BATCH_SIZE = EMBED_BATCH_LIMIT
 POLL_INTERVAL_SECONDS = 5.0
 
 

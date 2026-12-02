@@ -1,17 +1,7 @@
 """Reranker service — retrieval pipeline 第三段(M2)。
 
-百炼 `qwen3-rerank`(DashScope docs / console, 2026-05-13):
-- 端点:`POST https://dashscope.aliyuncs.com/compatible-api/v1/reranks`
-  (注意是 `compatible-api`,跟 chat 走的 `compatible-mode` 不通用)
-- 请求体是扁平结构:`model/query/documents/top_n/instruct/return_documents`;
-  不走 `input` / `parameters` 包裹(qwen3-vl-rerank / gte-rerank-v2 才走
-  `/api/v1/services/rerank/text-rerank/text-rerank` + 嵌套结构)
-- 限制:qwen3-rerank 单次最多 500 docs;每个 Query 或 Document 最多
-  4,000 tokens;单请求最大 120,000 tokens;支持 100+ 语言
-- 价格:¥0.0005/千 input tokens
-- 计费公式:`Query Tokens × Document 数量 + Document Tokens 总和`
-  (response.usage.total_tokens 已按此公式给值)
-- `gte-rerank-v2` 将于 2026-05-30 下线;新实现只用 qwen3-rerank
+百炼兼容端点 `/compatible-api/v1/reranks` 接收扁平请求，返回顶层
+`results` 和用于计费的 `usage.total_tokens`。
 
 P1 / P2 / P7 补齐(原实现绕过全部管控):
 - 走 `llm/admission.py` 的进程内并发闸门,与文本生成共用一个上限。
@@ -53,18 +43,10 @@ logger = logging.getLogger(__name__)
 
 DASHSCOPE_BASE = "https://dashscope.aliyuncs.com"
 RERANK_PATH = "/compatible-api/v1/reranks"
-DEFAULT_MODEL = "qwen3-rerank"
+DEFAULT_MODEL = "qwen3.7-text-rerank"
 DEFAULT_TOP_K = 10
 DEFAULT_TIMEOUT_S = 30.0
 QWEN3_RERANK_MAX_DOCUMENTS = 500
-QWEN3_RERANK_MAX_TOKENS_PER_ITEM = 4000
-QWEN3_RERANK_MAX_REQUEST_TOKENS = 120000
-QWEN3_VL_RERANK_TEXT_MAX_DOCUMENTS = 100
-QWEN3_VL_RERANK_IMAGE_MAX_DOCUMENTS = 40
-QWEN3_VL_RERANK_VIDEO_MAX_DOCUMENTS = 4
-QWEN3_VL_RERANK_MAX_TOKENS_PER_ITEM = 8000
-QWEN3_VL_RERANK_MAX_REQUEST_TOKENS = 120000
-GTE_RERANK_V2_DEPRECATION_DATE = "2026-05-30"
 
 # direct-evidence 检索 instruct:不要只因路径 / 标题相似就把近邻材料抬高。
 DEFAULT_INSTRUCT = (
@@ -74,7 +56,7 @@ DEFAULT_INSTRUCT = (
     "summary, or related topic match alone."
 )
 
-# memory §3 计费 + 单价
+# 华北2（北京）每千输入 token 价格（CNY）。
 RERANK_PRICE_PER_1K = Decimal("0.0005")
 
 

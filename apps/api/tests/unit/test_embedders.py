@@ -49,7 +49,7 @@ def _fake_response(vectors: list[list[float]], prompt_tokens: int = 0) -> Simple
     data = [
         SimpleNamespace(embedding=v, index=i, object="embedding") for i, v in enumerate(vectors)
     ]
-    usage = SimpleNamespace(prompt_tokens=prompt_tokens, total_tokens=prompt_tokens)
+    usage = SimpleNamespace(total_tokens=prompt_tokens)
     return SimpleNamespace(data=data, usage=usage, model=DEFAULT_EMBED_MODEL, object="list")
 
 
@@ -127,7 +127,7 @@ def test_dummy_exposes_model_and_dimensions() -> None:
 
 def test_dashscope_exposes_model_and_dimensions() -> None:
     e = DashscopeEmbedder(api_key="x", client=MagicMock(), dimensions=512)
-    assert e.model == "text-embedding-v4"
+    assert e.model == "qwen3.7-text-embedding"
     assert e.dimensions == 512
 
 
@@ -143,7 +143,7 @@ async def test_dashscope_passes_canonical_kwargs_and_decodes_response() -> None:
 
     client.embeddings.create.assert_awaited_once()
     kwargs = client.embeddings.create.await_args.kwargs
-    assert kwargs["model"] == "text-embedding-v4"
+    assert kwargs["model"] == "qwen3.7-text-embedding"
     assert kwargs["input"] == ["hello", "world"]
     assert kwargs["dimensions"] == 1024
     assert kwargs["encoding_format"] == "float"
@@ -152,7 +152,7 @@ async def test_dashscope_passes_canonical_kwargs_and_decodes_response() -> None:
     assert len(result.vectors) == 2
     assert result.vectors[0] == [0.1] * 1024
     assert result.tokens_in == 42
-    assert result.model == "text-embedding-v4"
+    assert result.model == "qwen3.7-text-embedding"
     # 0.0005 元/千 tokens, 42 tokens => 0.000021 元
     assert result.cost_cny == Decimal("42") * Decimal("0.5") / Decimal("1000000")
 
@@ -332,7 +332,7 @@ async def test_dashscope_does_not_retry_on_auth_error() -> None:
 
 def test_embed_cost_for_known_model() -> None:
     # 1000 tokens at 0.5 元/M => 0.0005 元
-    assert embed_cost_for(model="text-embedding-v4", tokens_in=1000) == Decimal("0.0005")
+    assert embed_cost_for(model="qwen3.7-text-embedding", tokens_in=1000) == Decimal("0.0005")
 
 
 def test_embed_cost_for_unknown_model_returns_zero() -> None:
