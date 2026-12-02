@@ -336,6 +336,109 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/projects/{project_id}/sessions": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** List Sessions */
+        readonly get: operations["list_sessions_api_projects__project_id__sessions_get"];
+        readonly put?: never;
+        /** Create Session */
+        readonly post: operations["create_session_api_projects__project_id__sessions_post"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/projects/{project_id}/sessions/{session_id}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Get Session View */
+        readonly get: operations["get_session_view_api_projects__project_id__sessions__session_id__get"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/projects/{project_id}/sessions/{session_id}/turns/latest": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Get Latest Turn */
+        readonly get: operations["get_latest_turn_api_projects__project_id__sessions__session_id__turns_latest_get"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/projects/{project_id}/sessions/{session_id}/turns": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Submit Turn */
+        readonly post: operations["submit_turn_api_projects__project_id__sessions__session_id__turns_post"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/projects/{project_id}/sessions/{session_id}/turns/{run_id}/{action}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Control Turn */
+        readonly post: operations["control_turn_api_projects__project_id__sessions__session_id__turns__run_id___action__post"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/projects/{project_id}/sessions/{session_id}/log": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Session Log */
+        readonly get: operations["session_log_api_projects__project_id__sessions__session_id__log_get"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/projects/{project_id}/jobs": {
         readonly parameters: {
             readonly query?: never;
@@ -433,7 +536,10 @@ export interface paths {
         };
         readonly get?: never;
         readonly put?: never;
-        /** Coach Turn */
+        /**
+         * Coach Turn
+         * @description 兼容原项目对话接口，新界面通过会话接口提交并查询进度。
+         */
         readonly post: operations["coach_turn_api_projects__project_id__turns_post"];
         readonly delete?: never;
         readonly options?: never;
@@ -649,6 +755,25 @@ export interface components {
             /** Updated At */
             readonly updated_at?: string | null;
         };
+        /** RunStatus */
+        readonly RunStatus: {
+            /** Id */
+            readonly id: number;
+            /**
+             * Turn Id
+             * Format: uuid
+             */
+            readonly turn_id: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            readonly state: RunStatusState;
+            /** Error */
+            readonly error: string | null;
+            /** Content */
+            readonly content: string;
+        };
         /** SemanticSearch */
         readonly SemanticSearch: {
             /** Query */
@@ -657,6 +782,53 @@ export interface components {
             readonly name?: string | null;
             /** Heading */
             readonly heading?: string | null;
+        };
+        /** SessionEvent */
+        readonly SessionEvent: {
+            /** Id */
+            readonly id: number;
+            /** Run Id */
+            readonly run_id: number | null;
+            /** Kind */
+            readonly kind: string;
+            /** Data */
+            readonly data: {
+                readonly [key: string]: unknown;
+            };
+            /**
+             * Created At
+             * Format: date-time
+             */
+            readonly created_at: string;
+        };
+        /** SessionItem */
+        readonly SessionItem: {
+            /** Id */
+            readonly id: number;
+            /** Title */
+            readonly title: string;
+        };
+        /** SessionMessage */
+        readonly SessionMessage: {
+            /** Id */
+            readonly id: number;
+            /**
+             * Role
+             * @enum {string}
+             */
+            readonly role: SessionMessageRole;
+            /** Content */
+            readonly content: string;
+            /** Interview Id */
+            readonly interview_id: string | null;
+            /** Interview Action */
+            readonly interview_action: SessionMessageInterview_action | null;
+        };
+        /** SessionView */
+        readonly SessionView: {
+            /** Messages */
+            readonly messages: readonly components["schemas"]["SessionMessage"][];
+            readonly run: components["schemas"]["RunStatus"] | null;
         };
         /** SourcesInput */
         readonly SourcesInput: {
@@ -1574,6 +1746,258 @@ export interface operations {
             };
         };
     };
+    readonly list_sessions_api_projects__project_id__sessions_get: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: {
+                readonly authorization?: string | null;
+                readonly "x-user-id"?: string | null;
+            };
+            readonly path: {
+                readonly project_id: number;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Successful Response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": readonly components["schemas"]["SessionItem"][];
+                };
+            };
+            /** @description Validation Error */
+            readonly 422: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    readonly create_session_api_projects__project_id__sessions_post: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: {
+                readonly authorization?: string | null;
+                readonly "x-user-id"?: string | null;
+            };
+            readonly path: {
+                readonly project_id: number;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Successful Response */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["SessionItem"];
+                };
+            };
+            /** @description Validation Error */
+            readonly 422: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    readonly get_session_view_api_projects__project_id__sessions__session_id__get: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: {
+                readonly authorization?: string | null;
+                readonly "x-user-id"?: string | null;
+            };
+            readonly path: {
+                readonly session_id: number;
+                readonly project_id: number;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Successful Response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["SessionView"];
+                };
+            };
+            /** @description Validation Error */
+            readonly 422: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    readonly get_latest_turn_api_projects__project_id__sessions__session_id__turns_latest_get: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: {
+                readonly authorization?: string | null;
+                readonly "x-user-id"?: string | null;
+            };
+            readonly path: {
+                readonly session_id: number;
+                readonly project_id: number;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Successful Response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["RunStatus"] | null;
+                };
+            };
+            /** @description Validation Error */
+            readonly 422: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    readonly submit_turn_api_projects__project_id__sessions__session_id__turns_post: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: {
+                readonly authorization?: string | null;
+                readonly "x-user-id"?: string | null;
+            };
+            readonly path: {
+                readonly session_id: number;
+                readonly project_id: number;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["TurnInput"];
+            };
+        };
+        readonly responses: {
+            /** @description Successful Response */
+            readonly 202: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["RunStatus"];
+                };
+            };
+            /** @description Validation Error */
+            readonly 422: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    readonly control_turn_api_projects__project_id__sessions__session_id__turns__run_id___action__post: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: {
+                readonly authorization?: string | null;
+                readonly "x-user-id"?: string | null;
+            };
+            readonly path: {
+                readonly session_id: number;
+                readonly run_id: number;
+                readonly action: PathsApiProjectsProject_idSessionsSession_idTurnsRun_idActionPostParametersPathAction;
+                readonly project_id: number;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Successful Response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["RunStatus"];
+                };
+            };
+            /** @description Validation Error */
+            readonly 422: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    readonly session_log_api_projects__project_id__sessions__session_id__log_get: {
+        readonly parameters: {
+            readonly query?: {
+                readonly before?: number | null;
+                readonly limit?: number;
+            };
+            readonly header?: {
+                readonly authorization?: string | null;
+                readonly "x-user-id"?: string | null;
+            };
+            readonly path: {
+                readonly session_id: number;
+                readonly project_id: number;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Successful Response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": readonly components["schemas"]["SessionEvent"][];
+                };
+            };
+            /** @description Validation Error */
+            readonly 422: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     readonly create_job_description_api_projects__project_id__jobs_post: {
         readonly parameters: {
             readonly query?: never;
@@ -1909,6 +2333,10 @@ export interface operations {
         };
     };
 }
+export enum PathsApiProjectsProject_idSessionsSession_idTurnsRun_idActionPostParametersPathAction {
+    pause = "pause",
+    resume = "resume"
+}
 export enum JobOutStatus {
     queued = "queued",
     running = "running",
@@ -1916,6 +2344,24 @@ export enum JobOutStatus {
     failed = "failed",
     insufficient_balance = "insufficient_balance",
     deadline_exceeded = "deadline_exceeded"
+}
+export enum RunStatusState {
+    queued = "queued",
+    running = "running",
+    pausing = "pausing",
+    paused = "paused",
+    interrupted = "interrupted",
+    succeeded = "succeeded",
+    failed = "failed"
+}
+export enum SessionMessageRole {
+    user = "user",
+    assistant = "assistant"
+}
+export enum SessionMessageInterview_action {
+    start = "start",
+    answer = "answer",
+    finish = "finish"
 }
 export enum TurnInputMode {
     auto = "auto",
