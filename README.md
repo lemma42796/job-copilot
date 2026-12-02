@@ -4,7 +4,7 @@
 
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Stack](https://img.shields.io/badge/stack-FastAPI%20%2B%20Next.js%20%2B%20Postgres-2f6fef)](#架构)
-[![LLM](https://img.shields.io/badge/LLM-Qwen%20%40%20DashScope-1f7ae0)](#配置)
+[![LLM](https://img.shields.io/badge/LLM-Qwen%20%40%20DashScope-1f7ae0)](docs/开发环境启动与配置.md#配置)
 
 ---
 
@@ -97,107 +97,17 @@ JobCopilot 面向正在准备软件工程岗位的计算机学习者和开发者
 
 | 功能 | 说明 |
 |------|------|
-| 本地优先 | Docker Compose 启动 Postgres、Redis、API、worker、Web、Caddy 和可选 Langfuse |
+| 本地优先 | Docker Compose 启动 Postgres、RabbitMQ、API、worker、Web、Caddy 和可选 Langfuse |
 | 多租户与计费 | 账号注册即发放体验额度,业务查询按 `user_id` 过滤,每次上游调用查余额并按实际 `cost_cny` 扣费 |
 | 异步长任务 | 出题、评分、整场总结、JD 一键分析统一走 **202 + job_id**,worker 进程执行,进度通过 SSE 订阅 |
 | 可观测 | 记录 `trace_id`、LLM calls、token/cost、cache metadata,可选接 Langfuse |
 | 手动闸门 | 测试、lint、typecheck、build、eval runner 保留命令入口,但 push 不自动触发 |
 
-完整请求/响应契约以开发环境 `/v1/docs` 和 `/v1/openapi.json` 为准;跨接口约束见 [`docs/TECH_DESIGN.md`](docs/TECH_DESIGN.md)。
+完整请求/响应契约以开发环境 `/v1/docs` 和 `/v1/openapi.json` 为准;跨接口约束见 [API 鉴权与事件订阅](docs/API鉴权、异步任务与事件订阅.md)。
 
-## 快速开始与开发
+## 快速开始
 
-### 前置条件
-
-- Docker with Compose v2
-- DashScope API Key: [阿里云百炼控制台](https://bailian.console.aliyun.com/)
-
-### Docker Compose 一键启动
-
-```bash
-git clone https://github.com/lemma42796/job-copilot.git
-cd job-copilot
-cp .env.example .env
-```
-
-编辑 `.env`:
-
-```bash
-DASHSCOPE_API_KEY=sk-your-key
-LLM_PROVIDER=dashscope
-JOBCOPILOT_ENV=dev
-```
-
-启动:
-
-```bash
-docker compose up -d
-```
-
-访问:
-
-```text
-Web app:  http://localhost:3000
-API:      http://localhost:8000/v1/health
-API docs: http://localhost:8000/v1/docs
-Langfuse: http://localhost:3001
-Caddy:    http://localhost
-```
-
-首次启动后先在 `http://localhost:3000/login` 注册一个账号 —— 所有业务接口都要登录态,注册时会发放一笔体验额度(`JOBCOPILOT_BILLING_SIGNUP_GRANT_CNY`)。
-
-Compose 有 8 个服务:`postgres`、`redis`、`api`、`worker`、`web`、`caddy`、`langfuse-db`、`langfuse`。其中 `worker` 是长任务执行进程(默认 2 副本,`JOBCOPILOT_WORKER_REPLICAS` 调整),`redis` 是它的任务队列。`api` 只处理在线请求,不再跑任何后台任务。
-
-```bash
-docker compose up -d --scale worker=4
-```
-
-### 本机进程开发
-
-```bash
-pnpm install
-uv sync
-
-pnpm --filter @jobcopilot/web dev
-uv run uvicorn jobcopilot_api.main:app --reload --app-dir apps/api/src --port 8000
-```
-
-日常开发推荐 Docker Postgres + 本机 API/Web 进程。完整 Docker Compose 更适合干净的一体化启动。
-
-### 手动验证闸门
-
-仓库保留验证命令,但默认由维护者手动运行,push 不自动触发。
-
-```bash
-uv run pytest -q
-uv run ruff check apps/api
-uv run mypy apps/api/src
-pnpm typecheck
-pnpm build
-```
-
-评测规范和组件证据见 [`evals/EVAL_GUIDE.md`](evals/EVAL_GUIDE.md)。
-
-## 配置
-
-| 变量 | 必填 | 说明 |
-|------|------|------|
-| `DASHSCOPE_API_KEY` | 是 | DashScope/Qwen API Key;Docker 会映射为 `JOBCOPILOT_DASHSCOPE_API_KEY` |
-| `LLM_PROVIDER` | 否 | 默认 `dashscope`;模板里保留 `deepseek` 备选 |
-| `JOBCOPILOT_ENV` | 否 | `dev`、`prod` 或 `test`;默认 `dev` |
-| `JOBCOPILOT_NOTES_FS_ROOT` | 否 | 本地 notes/recall 根目录;dev 未设置时优先使用 `test-notes/llm-notes` |
-| `LANGFUSE_PUBLIC_KEY` | 否 | 可选 Langfuse public key;留空时 SDK noop |
-| `LANGFUSE_SECRET_KEY` | 否 | 可选 Langfuse secret key |
-| `LANGFUSE_HOST` | 否 | 可选 Langfuse host;Compose 容器内默认 `http://langfuse:3000` |
-| `JOBCOPILOT_AUTH_SECRET` | 是(生产) | 令牌签名密钥;留空时所有 `/api/auth` 接口返回 401 |
-| `JOBCOPILOT_BILLING_SIGNUP_GRANT_CNY` | 否 | 注册赠额,默认 `5` |
-| `JOBCOPILOT_REDIS_URL` | 否 | 任务队列;留空时 worker 退化为轮询 `jobs` 表(仍然多副本安全) |
-| `JOBCOPILOT_WORKER_REPLICAS` | 否 | worker 副本数,默认 `2` |
-| `JOBCOPILOT_JOB_WORKER_CONCURRENCY` | 否 | 每个 worker 副本并发跑几条 job,默认 `4` |
-| `JOBCOPILOT_LLM_MAX_CONCURRENCY` | 否 | 进程内上游并发闸门,默认 `32` |
-| `JOBCOPILOT_DB_POOL_SIZE` / `JOBCOPILOT_DB_MAX_OVERFLOW` | 否 | 每进程连接池,默认 `20` / `20` |
-| `JOBCOPILOT_QUEUE_HIGH_WATERMARK` | 否 | 待执行任务水位,超过后新任务返回 503 + `Retry-After` |
-| `JOBCOPILOT_LLM_SEMANTIC_CACHE_ENABLED` | 否 | 语义近似缓存,默认关闭 |
+[启动与配置](docs/开发环境启动与配置.md)包含 Compose、本机开发、环境变量和手动验证命令。
 
 ## 使用方式
 
@@ -222,57 +132,7 @@ pnpm build
 
 ## 架构
 
-```text
-apps/web (Next.js 15 / React 19)
-  notes, quiz, jds UI
-  SSE client
-  macOS-style app shell
-        |
-        | REST + SSE
-        v
-apps/api (FastAPI / SQLAlchemy 2.x async, gunicorn + UvicornWorker)
-  routers:  auth, notes, quiz, jd, jobs, health
-  services: auth, billing, job, retrieval, quiz, answer, interview, jd, recall
-  llm:      provider abstraction, cache, semantic cache, pricing, logging, breaker
-  infra:    Postgres, pgvector, Redis Streams, Langfuse, request id
-        |                                   |
-        | 202 + job_id                      | REST/SSE 只读
-        v                                   |
-Redis Streams (consumer group + XACK)       |
-        |                                   |
-        v                                   |
-worker 进程 (N 副本)                         |
-  job_worker:   quiz / answer / finish / submit / jd_analysis
-  embed_worker: note_chunks embedding (FOR UPDATE SKIP LOCKED)
-  agents:       quiz_generator, answer_judge, jd_parser, jd_aggregator, coach_chat
-        |                                   |
-        v                                   v
-Postgres 16 + pgvector
-  users / user_balances / balance_transactions
-  jobs / job_events
-  notes / note_chunks / questions / quiz_sessions / session_answers
-  session_events / jds / jd_analyses / llm_response_cache / llm_calls
-        |
-        v
-DashScope / Qwen
-  generation, embedding, rerank
-```
-
-长任务一律走 **202 + job_id**:POST 只写一行 `jobs` 就返回,执行在 worker 进程,进度通过 `GET /api/jobs/{id}/stream` 订阅。断线后带上已收到的 `after_seq` 续读,不丢事件。
-
-所有业务表都带 `user_id`,service 层每条查询都按它过滤;笔记文件也按 `<notes_fs_root>/users/<user_id>/` 分目录。每次上游调用前查余额、调用后按实际 `cost_cny` 扣费,三条链路(生成 / rerank / embedding)都进 `llm_calls` + `balance_transactions`。
-
-### 技术栈
-
-| 层 | 技术 |
-|----|------|
-| Frontend | Next.js 15, React 19, TypeScript, Tailwind CSS, lucide-react |
-| Backend | FastAPI, Pydantic v2, SQLAlchemy 2.x async, sse-starlette |
-| Database | Postgres 16, pgvector, Alembic |
-| LLM | DashScope/Qwen, OpenAI-compatible SDK, structured output, prompt cache |
-| Retrieval | pgvector, tsvector, RRF, query rewrite, provider rerank, deterministic governance |
-| Observability | request id, `llm_calls`, token/cost audit, optional Langfuse v2 |
-| Tooling | Docker Compose, uv, pnpm, Biome, ruff, mypy, pytest |
+Web 通过 REST 和 SSE 访问 FastAPI。PostgreSQL 保存任务与事件，RabbitMQ 向独立 worker 投递长任务。详见[系统架构与模块边界](docs/系统架构与模块边界.md)。
 
 ### 项目结构
 
@@ -301,10 +161,10 @@ test-notes/         local dogfood notes and recall output
 
 | 文档 | 用途 |
 |------|------|
-| [`docs/STATUS.md`](docs/STATUS.md) | 项目已经实现、已经验证的最新状态 |
-| [`docs/TASKS.md`](docs/TASKS.md) | 当前任务和仍计划执行的未完成任务 |
+| [`docs/项目进度与验证边界.md`](docs/项目进度与验证边界.md) | 项目已经实现、已经验证的最新状态 |
+| [`docs/开发待办与验收条件.md`](docs/开发待办与验收条件.md) | 当前任务和仍计划执行的未完成任务 |
 | [`docs/TECH_DESIGN.md`](docs/TECH_DESIGN.md) | 技术架构、模块边界、数据流和稳定约束 |
-| [`evals/EVAL_GUIDE.md`](evals/EVAL_GUIDE.md) | 评测通用规范及各组件评测入口 |
+| [`evals/评测规范与组件索引.md`](evals/评测规范与组件索引.md) | 评测通用规范及各组件评测入口 |
 
 ## 贡献
 

@@ -11,7 +11,7 @@ purpose: 存档阿里云百炼 DashScope 原生协议的端点、请求参数与
 
 当前实现走的是 **OpenAI 兼容协议**(`https://dashscope.aliyuncs.com/compatible-mode/v1`),不是本文描述的原生协议。本文记录原生协议是因为:业务空间专属域名(`{WorkspaceId}.{region}.maas.aliyuncs.com`)的示例代码均以原生协议给出,若将来迁移到专属域名或需要原生协议独有的参数,需要这份对照。
 
-以本仓库实际行为为准的文档见 `docs/TECH_DESIGN.md` 与 `docs/STATUS.md`。
+以本仓库实际行为为准的文档见 `docs/TECH_DESIGN.md` 与 `docs/项目进度与验证边界.md`。
 
 # Base URL 与端点
 
