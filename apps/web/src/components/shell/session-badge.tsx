@@ -55,7 +55,7 @@ export function SessionBadge() {
         type="button"
         onClick={() => {
           clearSession();
-          window.location.href = '/login';
+          window.location.href = '/login?manual=1';
         }}
         className="underline"
       >
