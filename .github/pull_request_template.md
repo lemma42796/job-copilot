@@ -20,6 +20,6 @@
 ## 影响面
 - [ ] 数据库迁移(`alembic upgrade head` 已在本地验证)
 - [ ] 配置变更(`.env.example` 已同步)
-- [ ] 文档变更(`docs/` 已同步,STATUS.md 已更新)
+- [ ] 文档变更(`docs/` 已同步,项目进度与验证边界.md 已更新)
 - [ ] Prompt 改动(已新增版本号 + 评测达标)
 - [ ] 不向后兼容(已写 BREAKING CHANGE)
