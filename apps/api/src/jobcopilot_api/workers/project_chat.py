@@ -87,7 +87,7 @@ async def handle(run_id, prompts) -> None:
                 messages = await project_interview.conduct(db, run, payload, prompts[("project_coach", "v1.2.0")])
             else:
                 messages = await project_coach.coach(db, run, payload.content, payload.mode,
-                    prompts[("project_coach", "v1.5.1")], reasoning_effort=payload.reasoning_effort,
+                    prompts[("project_coach", "v1.6.0")], reasoning_effort=payload.reasoning_effort,
                     images=payload.images)
             # 回复、项目记忆和回合终态在同一事务中提交。
             assistant = messages[-1]

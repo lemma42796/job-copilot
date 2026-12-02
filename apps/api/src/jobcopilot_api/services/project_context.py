@@ -109,7 +109,7 @@ async def fit_prompt(db, run, prompt, context):
                 earlier[key] = old
 
     # 未改变界面的资料和日志。模型正文太大时，把附带的原始资料换成摘要。
-    for key in ("source_text", "jobs", "requirements", "memory", "files", "sources", "editable_memory"):
+    for key in ("source_text", "jobs", "requirements", "memory", "sources"):
         if size(prompt.system) + size(render(working)) <= INPUT_LIMIT - SUMMARY_LIMIT * 2:
             break
         if key in working:

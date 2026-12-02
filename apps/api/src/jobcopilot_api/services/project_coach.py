@@ -15,7 +15,7 @@ from jobcopilot_api.project_memory import PLAN_TEMPLATES, PROGRESS_NAME, PROGRES
 from jobcopilot_api.services import project_search, project_vectors
 from jobcopilot_api.services.project_context import fit_prompt, session_history
 from jobcopilot_api.services.project_jobs import JobDescription, attach_jobs
-from jobcopilot_api.services.project_search import ReadSection, SearchNotes, SemanticSearch, excerpt
+from jobcopilot_api.services.project_search import ListFiles, ReadSection, SearchNotes, SemanticSearch, excerpt
 from jobcopilot_api.services.project_sessions import rows, saved_turn
 from jobcopilot_api.services.project_turn import TurnRun
 
@@ -32,6 +32,7 @@ class Edit(BaseModel):
 
 class Decision(BaseModel):
     read_section: list[ReadSection] = Field(default_factory=list, max_length=12)
+    list_files: ListFiles | None = None
     search_notes: SearchNotes | None = None
     semantic_search: SemanticSearch | None = None
     edits: list[Edit] = Field(default_factory=list, max_length=24)
@@ -128,7 +129,10 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
             await project_search.check_owner(db, project, owner)
             return await perform(req)
 
-        return await run.step(db, key, "tool_result", invoke, details=details)
+        result = await run.step(db, key, "tool_result", invoke, details=details)
+        if name == "read_section" and "text" in result:
+            return {**result, "editable": req.name in writable}
+        return result
 
     targets = {t["jd_id"]: t for t in state["targets"]}
     jds = await rows(db, """SELECT id, title, raw_text FROM jds WHERE user_id=:u
@@ -140,7 +144,7 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
         AND deleted_at IS NULL AND id=:id""", u=owner, id=state["resume_id"])
     summary, history = await session_history(db, run)
     context = {"project_id": project, "project": state["name"], "mode": mode, "request": message,
-               "history": history, "history_summary": summary, "files": [*versions, *templates],
+               "history": history, "history_summary": summary,
                "jobs": [{**targets[j["id"]], "title": j["title"]} for j in jds],
                "tools": []}
     image_parts = [{"type": "image_url", "image_url": {"url": image}} for image in images or ()]
@@ -151,7 +155,6 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
     elif mode == "resume":
         raise HTTPException(422, "请先选择简历")
     context["sources"] = list(sources)
-    context["editable_memory"] = sorted(writable)
     note_names = set(versions) - writable
     consulted = set()
     required = ["AGENTS.md", PROGRESS_NAME]
@@ -183,6 +186,9 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
         if image_parts and not message:
             decision.save_jobs = []
         requests = [("read_section", req, read_section) for req in decision.read_section]
+        if decision.list_files:
+            requests.append(("list_files", decision.list_files,
+                lambda q: project_search.list_files(db, project, owner, q, revision=state["revision"])))
         if decision.search_notes:
             requests.append(("search_notes", decision.search_notes,
                 lambda q: project_search.search_notes(db, project, owner, q)))
