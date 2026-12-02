@@ -1,6 +1,6 @@
 # JobCopilot
 
-> 本地优先的 AI 求职准备工作台:把目标岗位 JD 累积成岗位要求地图和学习路径,再用自己的 Markdown 笔记做 RAG 面试陪练。
+> 本地优先的 AI 求职准备工作台。把目标岗位、简历和 Markdown 笔记放进同一个项目，制定复习计划并练习面试。
 
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Stack](https://img.shields.io/badge/stack-FastAPI%20%2B%20Next.js%20%2B%20Postgres-2f6fef)](#架构)
@@ -10,100 +10,32 @@
 
 ## 概览
 
-JobCopilot 面向正在准备软件工程岗位的计算机学习者和开发者,核心是两条相连的工作流:
+JobCopilot 面向正在准备软件工程岗位的计算机学习者和开发者。
 
-1. **JD Intelligence**:把陆续收集的目标岗位 JD 持久化到本地库,解析成结构化数据,聚合重复要求,重算频次,生成学习路径和 quiz topic 候选。
-2. **笔记 RAG 面试陪练**:导入 Markdown 笔记,只从相关笔记 chunks 里检索上下文,生成面试题,用 evidence 评分,并支持多轮补答和追问教练。
-
-项目是本地优先形态。你的笔记、JD、报告、练习 session 和 recall 文件默认保存在本机工作区和 Postgres 数据库里。LLM 调用通过你自己的 DashScope/Qwen API Key 完成。所有业务表都带 `user_id`,每次上游调用前查余额、调用后按实际成本扣费。
-
-### 为什么做 JobCopilot
-
-普通 LLM 官网已经能完成一次性面试问答。JobCopilot 聚焦的是单个聊天窗口很难长期承载的工作流:
-
-- **JD 研究是累积型资产**:真实求职周期里会持续收集几十条同类 JD,而不是一次性粘贴完。
-- **频次和证据比单次回答更重要**:用户真正需要的是要求地图、学习优先级、证据 JD 和可回看的报告。
-- **面试练习必须贴着自己的笔记**:题目和评分应锚定用户写过的 Markdown,避免模型凭训练数据自由发挥。
-- **多轮纠偏需要状态**:初答、补答、教练解释、分数、缺口和总结都需要刷新后可恢复、可回放。
-
-## 演示截图
-
-以下截图来自本地数据,覆盖前端的主要功能面。
-
-### JD 入库与结构化详情
-
-文本 JD 粘贴后立即解析入库,右侧展示结构化字段、技能、职责和成本审计。
-
-![JD 入库与结构化详情](docs/assets/screenshots/jd-library-detail.png)
-
-### JD 覆盖分析与优先补齐
-
-30 条 JD dogfood 报告会沉淀知识库 covered / partial / missing 覆盖矩阵,并把最该补的缺口排到前面。
-
-![JD 覆盖分析与优先补齐](docs/assets/screenshots/jd-analysis-coverage.png)
-
-### 岗位要求证据矩阵
-
-每个聚合后的岗位要求会保留命中短语、证据片段和 covered / partial / missing 状态。
-
-![岗位要求证据矩阵](docs/assets/screenshots/jd-analysis-requirements.png)
-
-### 学习路径与 Quiz Topics
-
-报告产出的 topic 可直接跳到 `/quiz`,把 JD 缺口转成下一轮面试练习。
-
-![学习路径与 Quiz Topics](docs/assets/screenshots/jd-analysis-learning-topics.png)
-
-### 本地笔记导入与笔记库
-
-浏览器直接读取本机 Markdown 目录或多文件,导入后进入 chunk + embedding 流程,按 folder / heading 组织成私有知识来源。
-
-![本地笔记导入](docs/assets/screenshots/notes-import.png)
-
-![Markdown 笔记库](docs/assets/screenshots/notes-library.png)
-
-### RAG 面试练习与评分证据
-
-从主题 query 进入出题、答题、evidence-bound 评分、多轮补答纠偏和整场总结;评分细节展开后可以看到 Coverage、Fidelity、Depth 的证据卡片和追问/补答上下文。
-
-![RAG 面试练习总结](docs/assets/screenshots/quiz-session-summary.png)
-
-![评分证据与多轮反馈](docs/assets/screenshots/quiz-scoring-evidence.png)
+一个项目可以关联多份目标岗位和一份当前简历，并保存自己的 Markdown 笔记和会话。模型结合这些资料做简历分析、备考咨询和复习规划。模拟面试逐题进行，结束后结合本场作答给出评分和复习建议。
 
 ## 功能特性
 
-### JD Intelligence
+### 备考与模拟面试
 
 | 功能 | 说明 |
 |------|------|
-| JD 库 | 支持文本粘贴上传 JD,立即调用 `jd_parser` 解析,并支持列表、详情、筛选、title 修改和软删 |
-| JD 一键分析 | `POST /api/jd-analyses` 走 202 + job_id:读取 parsed payload、聚合要求、同义去重、Python 重算频次、生成学习路径和 quiz topics |
-| 历史报告 | 保存 `jd_analyses` 快照,包含岗位要求地图、证据 JD ids、token/cost 审计和知识库覆盖矩阵 |
-| Topic 跳转 | 报告里的 quiz topic 候选可作为普通 `/quiz` 主题 query 进入面试练习 |
-| JD 输入边界 | 只支持文本 JD,不做截图 OCR |
-
-### 面试教练
-
-| 功能 | 说明 |
-|------|------|
-| Markdown 笔记入库 | 浏览器读取本地 Markdown,后端按 folder 和 heading 切 chunk,写入 Postgres |
-| Retrieval pipeline | query rewrite、hybrid search、RRF、provider rerank、deterministic governance、0 命中守门 |
-| 出题 | `QuizGenerator` 基于选出的 chunks 生成 source-grounded questions |
-| 评分 | `AnswerJudge` 返回 Coverage、Fidelity、Depth evidence,总分由 Python 计算 |
-| 多轮纠偏 | 初答和补答会进入评分;追问教练只解释反馈,不改答案、不重评 |
-| Session 沉淀 | 完成后可写入 `_recall/{session_id}.md` 复习总结 |
+| 目标岗位与简历 | 粘贴 JD 或在对话中发岗位截图并要求保存。选定目标岗位后，可以设置面试日期和优先岗位，并关联简历 |
+| 按需查找笔记 | 模型可以在当前项目里按文件名筛选、分页查找，也可以直接搜正文关键词。找到笔记后按需读取正文或小节，还可以在指定文件或小节内做语义搜索 |
+| 项目记忆 | 将岗位要求、复习计划和学习进度保存在项目的 Markdown 文件中，后续对话可以接着使用 |
+| 模拟面试 | 在对话中开始面试，逐题作答。结束后查看带作答引用的评分和复习建议 |
+| 多会话与恢复 | 同一个项目可以有多个会话。回复可暂停和恢复，工具调用和结果可在会话日志中查看 |
 
 ### 工程能力
 
 | 功能 | 说明 |
 |------|------|
 | 本地优先 | Docker Compose 启动 Postgres、RabbitMQ、API、worker、Web、Caddy 和可选 Langfuse |
-| 多租户与计费 | 账号注册即发放体验额度,业务查询按 `user_id` 过滤,每次上游调用查余额并按实际 `cost_cny` 扣费 |
-| 异步长任务 | 出题、评分、整场总结、JD 一键分析统一走 **202 + job_id**,worker 进程执行,进度通过 SSE 订阅 |
-| 可观测 | 记录 `trace_id`、LLM calls、token/cost、cache metadata,可选接 Langfuse |
-| 手动闸门 | 测试、lint、typecheck、build、eval runner 保留命令入口,但 push 不自动触发 |
+| 账号隔离与计费 | 按账号限制资料访问。调用模型前检查余额，调用后按实际成本扣费 |
+| 异步执行 | 项目对话和笔记索引由独立 worker 执行 |
+| 可观测 | 记录 `trace_id`、模型调用、token 用量和成本，可选接入 Langfuse |
 
-完整请求/响应契约以开发环境 `/v1/docs` 和 `/v1/openapi.json` 为准;跨接口约束见 [API 鉴权与事件订阅](docs/API鉴权、异步任务与事件订阅.md)。
+完整请求与响应契约见开发环境的 `/v1/docs` 和 `/v1/openapi.json`。跨接口约束见 [API 鉴权与事件订阅](docs/API鉴权、异步任务与事件订阅.md)。
 
 ## 快速开始
 
@@ -111,28 +43,14 @@ JobCopilot 面向正在准备软件工程岗位的计算机学习者和开发者
 
 ## 使用方式
 
-### 分析岗位 JD
-
-1. 打开 `http://localhost:3000/jds`。
-2. 粘贴一条 JD,后端会立即解析并保存结构化结果。
-3. 持续上传同类岗位 JD。
-4. 选择分析范围:全部、最近 N 条、指定 ids 或 title 筛选。
-5. 点击一键分析。
-6. 查看岗位要求地图、学习路径、知识库覆盖矩阵和 quiz topic 候选。
-
-### 用笔记练面试
-
-1. 打开 `http://localhost:3000/notes`。
-2. 导入或编写 Markdown 笔记。
-3. 打开 `http://localhost:3000/quiz`。
-4. 输入一个主题 query,或从 JD 报告 topic 跳转过来。
-5. 一次回答一道题。
-6. 答得不完整时用补答继续评分;看不懂反馈时追问教练。
-7. 完成 session 后生成 recall 总结。
+1. 打开 `http://localhost:3000`，登录后新建项目。
+2. 打开「项目资料」，添加并选中目标岗位，上传简历和 Markdown 笔记。
+3. 回到会话，选择「备考咨询」「简历分析」或「制定复习计划」。也可以直接问「我的笔记里哪篇讲 MySQL 的 MVCC？」
+4. 在会话里说「开始模拟面试」，逐题作答。准备结束时说「结束面试」，查看评分和复习建议。
 
 ## 架构
 
-Web 通过 REST 和 SSE 访问 FastAPI。PostgreSQL 保存任务与事件，RabbitMQ 向独立 worker 投递长任务。详见[系统架构与模块边界](docs/系统架构与模块边界.md)。
+Web 通过 REST API 访问 FastAPI。PostgreSQL 保存项目资料、会话和工具日志，RabbitMQ 将对话回合投递给独立 worker。详见 [系统架构与模块边界](docs/系统架构与模块边界.md)。
 
 ### 项目结构
 
@@ -151,11 +69,9 @@ test-notes/         local dogfood notes and recall output
 
 ## 限制与非目标
 
-- 单机本地 dogfood 形态;有账号 / 登录 / 计费,但不追求 SaaS 运营与多机部署。
-- JD 上传只支持文本粘贴,不做截图 OCR。
-- JD 聚合不是 RAG pipeline。它是对选定 parsed JDs 的有界归纳统计;RAG 只在 topic 进入 `/quiz` 后发生。
+- 项目面向单机部署。
 - 项目明确不做简历生成、简历定制、投递追踪。
-- 自动化验证不会在每次 push 时运行,需要维护者按需手动跑。
+- 测试、lint、typecheck、build 和评测由维护者手动运行。
 
 ## 文档导航
 
@@ -172,7 +88,7 @@ test-notes/         local dogfood notes and recall output
 
 - README、文档、onboarding 改进。
 - 有清晰复现路径的 bug fix。
-- 不扩大产品边界的 JD Intelligence 改进。
+- 备考和模拟面试相关改进。
 - 让手动验证路径更清楚的开发体验改进。
 
 请保持改动聚焦,并说明你做过哪些手动验证。
@@ -190,6 +106,6 @@ test-notes/         local dogfood notes and recall output
 
 JobCopilot is a local-first AI job-preparation workspace for CS learners and developers.
 
-It helps you collect job descriptions over time, turn them into requirement maps, knowledge-coverage matrices, and learning paths, then practice those topics with a note-grounded RAG interview coach.
+Each project brings together target job descriptions, a resume, Markdown notes, and conversations. The AI model can find notes by filename or keyword, read relevant sections, and help you plan your preparation or run a mock interview.
 
 The project is intentionally local-first, with per-user accounts and billing, manual validation gates, and a clear non-goal list around resume generation, application tracking, and SaaS expansion.
