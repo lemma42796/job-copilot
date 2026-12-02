@@ -41,7 +41,6 @@ from jobcopilot_api.settings import settings
 
 logger = logging.getLogger(__name__)
 
-DASHSCOPE_BASE = "https://dashscope.aliyuncs.com"
 RERANK_PATH = "/compatible-api/v1/reranks"
 DEFAULT_MODEL = "qwen3.7-text-rerank"
 DEFAULT_TOP_K = 10
@@ -81,7 +80,7 @@ def _get_http_client() -> httpx.AsyncClient:
                 "reranker requires non-empty JOBCOPILOT_DASHSCOPE_API_KEY"
             )
         _http_client = httpx.AsyncClient(
-            base_url=DASHSCOPE_BASE,
+            base_url=settings.dashscope_origin,
             headers={
                 "Authorization": f"Bearer {settings.dashscope_api_key}",
                 "Content-Type": "application/json",

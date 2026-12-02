@@ -46,7 +46,7 @@ from jobcopilot_api.infra.langfuse import (
     start_generation,
 )
 from jobcopilot_api.llm.errors import LLMAuthError, LLMTimeoutError, LLMUpstreamError
-from jobcopilot_api.llm.providers.dashscope import DASHSCOPE_BASE_URL
+from jobcopilot_api.settings import settings
 
 # ---------- 常量 ----------
 
@@ -224,7 +224,7 @@ class DashscopeEmbedder:
         api_key: str,
         model: str = DEFAULT_EMBED_MODEL,
         dimensions: int = EMBED_DIMENSIONS,
-        base_url: str = DASHSCOPE_BASE_URL,
+        base_url: str | None = None,
         timeout_s: float = 30.0,
         retry_attempts: int = DEFAULT_RETRY_ATTEMPTS,
         retry_wait: wait_base = DEFAULT_RETRY_WAIT,
@@ -232,6 +232,8 @@ class DashscopeEmbedder:
     ) -> None:
         if not api_key and client is None:
             raise ValueError("DashscopeEmbedder requires a non-empty api_key")
+        if base_url is None:
+            base_url = settings.dashscope_openai_base_url
         self._client = client or build_async_openai_client(
             api_key=api_key,
             base_url=base_url,
