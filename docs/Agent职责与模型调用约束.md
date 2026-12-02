@@ -1,34 +1,30 @@
 ---
 title: Agent职责与模型调用约束
 owner: lemma42796
-last_updated: 2026-11-30
-purpose: 记录Agent职责与模型调用约束。
+last_updated: 2026-12-02
+purpose: 记录项目对话的模型职责及调用约束。
 ---
 
 # Agent职责与模型调用约束
 
-| 组件 | 职责 | 关键边界 |
-|------|------|----------|
-| QueryRewriter | 生成可检索改写和权重 | 保留原始实体与否定条件 |
-| QuizGenerator | 基于 final context 出题和采分点 | 只能引用本次 context |
-| AnswerJudge | 输出三层 label / evidence / coach message | Python 算分;必要时受控查笔记 |
-| InterviewCoach | 状态机分支、纠偏、恢复和总结 | 不是自由多 Agent 对话 |
-| JdParser | 单 JD 结构化抽取 | 找不到的信息留空,不补全 |
-| JdAggregator | 多 JD 技术栈合并、学习路径 | LLM 合并,Python 重算频次 |
+## 项目对话
 
-Prompt 和模型规则:
+| 调用 | 模型职责 | 后端职责 |
+|------|----------|----------|
+| 意图判断 | 在自动模式判断普通对话、计划或模拟面试操作 | 按当前会话状态限制允许的操作 |
+| 备考对话 | 按需请求工具，根据结果生成回复或提出写入 | 按项目规则读写资料。见[笔记、面试与岗位分析数据流](笔记、面试与岗位分析数据流.md) |
+| 模拟面试 | 根据本场上下文生成下一题或评分 | 维护面试状态，保存结果 |
+| 摘要 | 压缩过长的历史或本轮上下文 | 保留原始消息和工具结果，供会话查看与回合恢复 |
 
-- 当前文本 Agent 统一使用 `qwen3.8-flash`;temperature 由具体 Agent 显式配置。
-- thinking 默认开启,力度为 `reasoning_effort=medium`(思维链预算 16384 token),三个 tier 一致。上游要求 `reasoning_effort` 与 `thinking_budget` 不可同设,故全仓只下发前者。例外:AnswerJudge 在强制指定工具的轮次单独关闭 thinking,因为上游不支持思考模式下强制调用某个工具。
-- prompt 修改必须 bump version;启动时从仓库 prompt 资产同步到 `prompt_versions`。
-- 应用层 response cache 缓完整请求 / 响应;query embedding eval 默认 cache-only。缓存键包含 `user_id`,**跨用户不共享** —— 缓存的 `request` 里是用户原始输入(笔记片段、query),跨用户复用等于内容泄露。语义近似缓存(`llm/semantic_cache.py`)同样按用户隔离,默认关闭。
-- Context Cache 只优化 provider 计算和计费,不是会话记忆,当前显式模式默认关闭。
-- Langfuse 环境变量必须在 import routers / agents / llm 前完成镜像。
-- 文本 LLM Provider 调用必须通过共享 admission gate,避免各 Agent 各自设置互不相干的并发上限。
-- embeddings 和 rerank 不在 OpenAI auto-instrument 覆盖范围,需要显式 generation trace。
+## 调用约束
+
+- 模型用结构化 JSON 返回工具请求和最终回复。后端用 Pydantic 校验，再执行工具或保存结果。相同工具和参数在本轮复用已有结果。
+- 修改提示词时新增版本。启动时从仓库加载并同步到 `prompt_versions`，模型调用记录关联使用的版本。
+- 文本生成由 tier 配置选择模型。默认开启思考，力度为 `medium`。项目对话可选思考档位，摘要关闭思考。上游只接收 `reasoning_effort`，避免与 `thinking_budget` 同时下发。
+- 应用层响应缓存按账号与完整输入隔离。项目对话的结果可能带项目记忆的写入指令，因此使用精确匹配。图片对话跳过响应缓存。Provider 上下文缓存只影响上游计算与计费，会话记忆由应用维护。
+- 文本生成通过进程内共享并发闸门，实际调用和重试共用额度。
 
 ## 调用观测
 
-- `llm_calls` 记录 feature、model、thinking、tokens、cost、latency、success、trace 和关联实体。
-- Langfuse public key 为空时进入 noop;CLI / eval 脚本仍需显式管理 SDK 生命周期。
-- 缓存命中不占文本生成并发额度。实际 provider 调用及其重试共用额度。
+- `llm_calls` 记录调用归属、模型、用量、成本、延迟和结果。Langfuse 为可选观测入口。
+- 缓存命中不占文本生成并发额度。Embedding 调用单独记录观测数据。
