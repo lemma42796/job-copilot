@@ -1,24 +1,26 @@
 """项目内的原文读取、关键词搜索、记忆编辑和学习对话。"""
 import json
 import re
+from hashlib import sha256
 from typing import Literal
-from uuid import UUID
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from jobcopilot_api.infra.llm import get_llm_client
-from jobcopilot_api.infra.prompts import LoadedPrompt, render_user
+from jobcopilot_api.infra.prompts import LoadedPrompt
 from jobcopilot_api.llm.tiers import ReasoningEffort, Tier
 from jobcopilot_api.project_memory import PLAN_TEMPLATES, PROGRESS_NAME, PROGRESS_TEMPLATE
 from jobcopilot_api.services import project_search, project_vectors
-from jobcopilot_api.services.billing_service import assert_can_spend
+from jobcopilot_api.services.project_context import fit_prompt, session_history
 from jobcopilot_api.services.project_search import ReadSection, SearchNotes, SemanticSearch, excerpt
+from jobcopilot_api.services.project_sessions import rows, saved_turn
+from jobcopilot_api.services.project_turn import TurnRun
 
 
 CoachMode = Literal["chat", "plan", "resume"]
+TOOL_ATTEMPT_LIMIT = 2
 
 
 class Edit(BaseModel):
@@ -35,14 +37,9 @@ class Decision(BaseModel):
     reply: str = ""
 
 
-async def rows(db, sql, **params):
-    result = await db.execute(text(sql), params)
-    return [dict(row) for row in result.mappings()]
-
-
-async def saved_turn(db, project, token):
-    return await rows(db, """SELECT id, role, content, interview_id, interview_action FROM coach_messages
-        WHERE project_id=:project AND turn_id=:token ORDER BY id""", project=project, token=token)
+def tool_key(name, req):
+    arguments = json.dumps(req.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
+    return f"tool:{name}:" + sha256(arguments.encode()).hexdigest()
 
 
 def apply_edits(edits, mode, versions, originals, writable, templates):
@@ -70,14 +67,13 @@ def apply_edits(edits, mode, versions, originals, writable, templates):
     return updated
 
 
-async def coach(db: AsyncSession, project: int, owner: int, token: UUID, message: str,
+async def coach(db: AsyncSession, run: TurnRun, message: str,
                 mode: CoachMode, prompt: LoadedPrompt, *,
                 reasoning_effort: ReasoningEffort | None = None):
-    prior = await saved_turn(db, project, token)
-    if prior:
-        return prior
+    project, owner = run.project_id, run.owner
     state = (await rows(db, """SELECT name, revision, targets, resume_id FROM coach_projects
         WHERE id=:p AND user_id=:u""", p=project, u=owner))[0]
+    await run.check_revision(db, state["revision"])
     if mode == "plan" and not state["targets"]:
         raise HTTPException(422, "请先选择目标岗位")
     documents = await rows(db, "SELECT d.name,d.version,d.coach_memory " + project_search.OWNED_DOCUMENTS
@@ -93,29 +89,44 @@ async def coach(db: AsyncSession, project: int, owner: int, token: UUID, message
         templates[PROGRESS_NAME] = PROGRESS_TEMPLATE
     writable.update(templates)
     originals = {}
-    tool_cache = {}
+
+    async def load_original(name):
+        if name in templates:
+            originals[name] = templates[name]
+        elif name in versions and name not in originals:
+            doc = await rows(db, "SELECT d.content,d.version " + project_search.OWNED_DOCUMENTS
+                             + " AND d.name=:name", project=project, owner=owner, name=name)
+            if not doc or doc[0]["version"] != versions[name]:
+                raise HTTPException(409, "项目资料已更新，请重新发送")
+            originals[name] = doc[0]["content"]
 
     async def read_section(req):
         if req.name in sources:
             return excerpt(sources[req.name], req)
-        if req.name in templates:
-            originals[req.name] = templates[req.name]
-        elif req.name not in versions:
-            return {"error": "找不到文件"}
-        elif req.name not in originals:
-            doc = await rows(db, "SELECT d.content,d.version " + project_search.OWNED_DOCUMENTS
-                             + " AND d.name=:name", project=project, owner=owner, name=req.name)
-            if not doc or doc[0]["version"] != versions[req.name]:
-                raise HTTPException(409, "项目资料已更新，请重新发送")
-            originals[req.name] = doc[0]["content"]
-        return excerpt(originals[req.name], req)
+        await load_original(req.name)
+        return excerpt(originals[req.name], req) if req.name in originals else {"error": "找不到文件"}
 
-    async def cached_tool(name, req, run):
-        await project_search.check_owner(db, project, owner)
-        key = (name, req.model_dump_json())
-        if key not in tool_cache:
-            tool_cache[key] = await run(req)
-        return tool_cache[key]
+    async def call_tool(name, req, perform):
+        key = tool_key(name, req)
+        details = {"tool": name, "arguments": req.model_dump(mode="json")}
+
+        async def started():
+            return True
+
+        async def invoke():
+            # 只有结果尚未落盘的中断允许再试一次。先记录开始，进程重启后仍能计数。
+            for attempt in range(1, TOOL_ATTEMPT_LIMIT + 1):
+                attempt_key = f"{key}:attempt:{attempt}"
+                if attempt_key not in run.steps:
+                    await run.step(db, attempt_key, "tool_started", started,
+                                   details={**details, "attempt": attempt})
+                    break
+            else:
+                return {"error": "同参数的工具请求连续中断，请改用其他参数", "matches": []}
+            await project_search.check_owner(db, project, owner)
+            return await perform(req)
+
+        return await run.step(db, key, "tool_result", invoke, details=details)
 
     targets = {t["jd_id"]: t for t in state["targets"]}
     jds = await rows(db, """SELECT id, title, raw_text FROM jds WHERE user_id=:u
@@ -125,10 +136,9 @@ async def coach(db: AsyncSession, project: int, owner: int, token: UUID, message
         raise HTTPException(409, "所选岗位已移除，请重新选择")
     resume = await rows(db, """SELECT title, content_md FROM resumes WHERE user_id=:u
         AND deleted_at IS NULL AND id=:id""", u=owner, id=state["resume_id"])
-    history = await rows(db, """SELECT role, content FROM coach_messages
-        WHERE project_id=:p ORDER BY id DESC LIMIT 12""", p=project)
+    summary, history = await session_history(db, run)
     context = {"project_id": project, "project": state["name"], "mode": mode, "request": message,
-               "history": list(reversed(history)), "files": [*versions, *templates],
+               "history": history, "history_summary": summary, "files": [*versions, *templates],
                "jobs": [{**targets[j["id"]], "title": j["title"]} for j in jds],
                "tools": []}
     # 将原始输入作为可分页读取的虚拟文件，避免每次练习都塞入全部 JD。
@@ -145,22 +155,33 @@ async def coach(db: AsyncSession, project: int, owner: int, token: UUID, message
     if mode == "plan":
         required += PLAN_TEMPLATES.keys()
         context["source_text"] = {k: excerpt(v, ReadSection(name=k)) for k, v in sources.items()}
-    context["memory"] = {name: await cached_tool("read_section", ReadSection(name=name), read_section)
+    for name in required:
+        await load_original(name)
+    context["memory"] = {name: await call_tool("read_section", ReadSection(name=name), read_section)
                          for name in required}
-    for _ in range(7):
-        await db.commit()  # 模型思考时释放数据库连接。
-        await assert_can_spend(owner)
-        result = await get_llm_client().complete(
-            feature="project_coach", tier=Tier.STANDARD, user_id=owner, related_id=project,
-            related_entity="coach_project", system=prompt.system, temperature=0.2,
-            reasoning_effort=reasoning_effort,
-            user=render_user(prompt.user_template, context=json.dumps(context, ensure_ascii=False)),
-            response_schema=Decision, prompt_version_id=prompt.id)
-        decision = result.parsed
-        if not isinstance(decision, Decision):
-            raise HTTPException(502, "AI 回复格式异常，请重试")
-        if not (decision.read_section or decision.search_notes or decision.semantic_search) and decision.reply.strip():
+    seen_tools = {tool_key("read_section", ReadSection(name=name)) for name in required}
+    read_for_edit = set(required)
+    invalid_edits = set()
+    step = 0
+    while True:
+        decision = await run.model(db, f"decision:{step}", Decision, tier=Tier.STANDARD,
+            system=prompt.system, temperature=0.2, reasoning_effort=reasoning_effort,
+            user=await fit_prompt(db, run, prompt, context), prompt_version_id=prompt.id)
+        step += 1
+        requests = [("read_section", req, read_section) for req in decision.read_section]
+        if decision.search_notes:
+            requests.append(("search_notes", decision.search_notes,
+                lambda q: project_search.search_notes(db, project, owner, q)))
+        if decision.semantic_search:
+            requests.append(("semantic_search", decision.semantic_search,
+                lambda q: project_vectors.semantic_search(db, project, owner, q)))
+
+        if decision.reply.strip() and all(tool_key(name, req) in seen_tools for name, req, _ in requests):
             try:
+                # 恢复时工具结果来自日志，编辑仍以当前版本的完整原文校验。
+                for edit in decision.edits:
+                    if edit.name in writable and edit.name in read_for_edit:
+                        await load_original(edit.name)
                 updated = apply_edits(decision.edits, mode, versions, originals, writable, templates)
                 if mode == "plan":
                     if note_names and not consulted:
@@ -171,42 +192,47 @@ async def coach(db: AsyncSession, project: int, owner: int, token: UUID, message
                         ):
                             raise ValueError(f"请将首次分析结果写入{name}")
             except ValueError as exc:
+                invalid = (str(exc), tuple(edit.model_dump_json() for edit in decision.edits))
+                if invalid in invalid_edits:
+                    raise HTTPException(502, str(exc)) from exc
+                invalid_edits.add(invalid)
                 context["tools"].append({"edit_error": str(exc)})
                 continue
             break
-        observations = {}
-        if decision.read_section:
-            observations["read_section"] = []
-        for req in decision.read_section:
-            found = await cached_tool("read_section", req, read_section)
-            if req.name in note_names and "text" in found:
-                consulted.add(req.name)
-            observations["read_section"].append({"request": req.model_dump(), "result": found})
-        if decision.search_notes:
-            req = decision.search_notes
-            found = await cached_tool("search_notes", req,
-                lambda q: project_search.search_notes(db, project, owner, q))
-            if req.name is None or req.name in note_names:
-                consulted.add("search_notes")
-            observations["search_notes"] = {"request": req.model_dump(), "matches": found}
-        if decision.semantic_search:
-            req = decision.semantic_search
-            found = await cached_tool("semantic_search", req,
-                lambda q: project_vectors.semantic_search(db, project, owner, q))
-            consulted.update(m["name"] for m in found["matches"] if m["name"] in note_names)
-            observations["semantic_search"] = {"request": req.model_dump(), **found}
-        context["tools"].append(observations)
-    else:
-        raise HTTPException(502, "AI 未能完成本轮整理，请缩小问题范围后重试")
+        if not requests:
+            raise HTTPException(502, "教练没有回复，也没有请求新的工具操作")
 
-    revision = await db.scalar(text("""UPDATE coach_projects SET revision=revision+1
-        WHERE id=:p AND user_id=:u AND revision=:rev RETURNING revision"""),
-        {"p": project, "u": owner, "rev": state["revision"]})
-    if revision is None:
-        duplicate = await saved_turn(db, project, token)
-        if duplicate:
-            return duplicate
-        raise HTTPException(409, "项目已更新，请重新发送")
+        observations = []
+        for name, req, perform in requests:
+            key = tool_key(name, req)
+            if key in seen_tools:
+                continue
+            seen_tools.add(key)
+            found = await call_tool(name, req, perform)
+            observations.append({"tool": name, "request": req.model_dump(), "result": found})
+            if name == "read_section" and "text" in found:
+                read_for_edit.add(req.name)
+                if req.name in note_names:
+                    consulted.add(req.name)
+            elif name == "search_notes" and isinstance(found, list) and (req.name is None or req.name in note_names):
+                consulted.add(name)
+            elif name == "semantic_search":
+                consulted.update(m["name"] for m in found["matches"] if m["name"] in note_names)
+        if observations:
+            context.pop("repeated_tools", None)
+            context["tools"].append(observations)
+        elif "repeated_tools" in context:
+            raise HTTPException(502, "教练反复请求同一个工具和参数，请换一种提问方式")
+        else:
+            context["repeated_tools"] = "这些工具参数已经执行过。使用已有结果作答，或请求不同的工具参数。"
+
+    await run.ready(db, hold=True)
+    if updated:
+        revision = await db.scalar(text("""UPDATE coach_projects SET revision=revision+1
+            WHERE id=:p AND user_id=:u AND revision=:rev RETURNING revision"""),
+            {"p": project, "u": owner, "rev": state["revision"]})
+        if revision is None:
+            raise HTTPException(409, "项目已更新，请重新发送")
     for name, content in updated.items():
         args = {"p": project, "name": name, "content": content}
         if name in versions:
@@ -219,9 +245,7 @@ async def coach(db: AsyncSession, project: int, owner: int, token: UUID, message
         if await db.scalar(text(sql), args) is None:
             raise HTTPException(409, "项目记忆已更新，请重新发送")
     for role, content in [("user", message), ("assistant", decision.reply)]:
-        await db.execute(text("""INSERT INTO coach_messages(project_id,turn_id,role,content)
-            VALUES (:p,:token,:role,:content)"""),
-            {"p": project, "token": token, "role": role, "content": content})
-    turn = await saved_turn(db, project, token)
-    await db.commit()
-    return turn
+        await db.execute(text("""INSERT INTO coach_messages(project_id,session_id,turn_id,role,content)
+            VALUES (:p,:session,:token,:role,:content)"""),
+            {"p": project, "session": run.session_id, "token": run.token, "role": role, "content": content})
+    return await saved_turn(db, run.session_id, run.token)

@@ -1,0 +1,143 @@
+"""RabbitMQ 投递项目会话回合，归属、进度和租约以数据库为准。"""
+import asyncio
+from uuid import uuid4
+
+import structlog
+from fastapi import HTTPException
+from sqlalchemy import text
+
+from jobcopilot_api.infra.db import get_sessionmaker
+from jobcopilot_api.infra.prompts import load_prompt_versions
+from jobcopilot_api.infra.queue import RabbitMQJobQueue
+from jobcopilot_api.llm.errors import LLMAuthError, LLMSchemaInvalidError
+from jobcopilot_api.services import project_coach, project_interview
+from jobcopilot_api.services.project_sessions import TurnInput, add_event, rows
+from jobcopilot_api.services.project_turn import RunStopped, TurnRun
+from jobcopilot_api.settings import settings
+
+log = structlog.get_logger(__name__)
+LEASE_TIME = "interval '45 seconds'"
+HEARTBEAT_SECONDS = 10
+
+
+async def dispatch(queue: RabbitMQJobQueue, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        async with get_sessionmaker()() as db, db.begin():
+            expired = await rows(db, """WITH expired AS (
+                SELECT id FROM coach_turn_runs WHERE lease_until <= now()
+                ORDER BY lease_until LIMIT 32 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE coach_turn_runs r
+            SET state=CASE WHEN r.state='pausing' THEN 'paused' ELSE 'interrupted' END,
+                error=CASE WHEN r.state='pausing' THEN NULL ELSE '执行进程中断，可以恢复本轮' END,
+                lease_key=NULL,lease_until=NULL
+            FROM expired WHERE r.id=expired.id RETURNING r.id,r.session_id,r.state""")
+            for row in expired:
+                await add_event(db, row["session_id"], row["state"],
+                                {"reason": "worker_lease_expired"}, run_id=row["id"])
+
+        async with get_sessionmaker()() as db, db.begin():
+            run_id = await db.scalar(text("""SELECT id FROM coach_turn_runs
+                WHERE state='queued' AND NOT published ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"""))
+            if run_id is not None:
+                await queue.publish(run_id)
+                await db.execute(text("UPDATE coach_turn_runs SET published=true WHERE id=:id"), {"id": run_id})
+        if run_id is None:
+            await asyncio.sleep(settings.job_poll_interval_s)
+
+
+async def heartbeat(run: TurnRun) -> None:
+    while True:
+        await asyncio.sleep(HEARTBEAT_SECONDS)
+        try:
+            async with get_sessionmaker()() as db, db.begin():
+                renewed = await db.scalar(text(f"""UPDATE coach_turn_runs SET lease_until=now()+{LEASE_TIME}
+                    WHERE id=:id AND lease_key=:lease AND lease_until>now() RETURNING id"""), run.lease_params)
+            if renewed is None:
+                return
+        except Exception:
+            log.exception("coach_heartbeat_failed", run_id=run.id)
+
+
+async def handle(run_id, prompts) -> None:
+    lease = uuid4()
+    async with get_sessionmaker()() as db, db.begin():
+        claimed = await rows(db, f"""UPDATE coach_turn_runs r
+            SET state='running',lease_key=:lease,lease_until=now()+{LEASE_TIME}
+            FROM coach_sessions s JOIN coach_projects p ON p.id=s.project_id
+            WHERE r.id=:id AND r.session_id=s.id AND r.state='queued'
+            RETURNING r.session_id,r.turn_id,r.payload,s.project_id,p.user_id""", id=run_id, lease=lease)
+        if not claimed:
+            return
+        row = claimed[0]
+        run = TurnRun(run_id, row["session_id"], row["project_id"], row["user_id"], row["turn_id"], lease,
+                      prompts[("coach_session_summary", "v1.0.0")])
+        await add_event(db, run.session_id, "running", {}, run_id=run.id)
+
+    pulse = asyncio.create_task(heartbeat(run))
+    try:
+        async with get_sessionmaker()() as db:
+            await run.load_steps(db)
+            await run.ready(db)
+            payload = TurnInput.model_validate(row["payload"])
+            if payload.mode == "auto":
+                payload = await project_interview.resolve_mode(db, run, payload,
+                                                               prompts[("project_coach", "v1.2.1")])
+            if payload.mode in ("start", "answer", "finish"):
+                messages = await project_interview.conduct(db, run, payload, prompts[("project_coach", "v1.2.0")])
+            else:
+                messages = await project_coach.coach(db, run, payload.content, payload.mode,
+                    prompts[("project_coach", "v1.4.0")], reasoning_effort=payload.reasoning_effort)
+            # 回复、项目记忆和回合终态在同一事务中提交。
+            assistant = messages[-1]
+            await add_event(db, run.session_id, "assistant_message",
+                            {**assistant, "interview_id": str(assistant["interview_id"]) if assistant["interview_id"]
+                             else None}, run_id=run.id)
+            await run.end(db, "succeeded")
+            await db.commit()
+    except RunStopped:
+        pass
+    except Exception as exc:
+        log.exception("coach_turn_failed", run_id=run.id)
+        await record_failure(run, exc)
+    finally:
+        pulse.cancel()
+        await asyncio.gather(pulse, return_exceptions=True)
+
+
+async def record_failure(run: TurnRun, exc: Exception) -> None:
+    if isinstance(exc, HTTPException):
+        state, error = "failed", str(exc.detail)
+    elif isinstance(exc, (LLMAuthError, LLMSchemaInvalidError)):
+        state, error = "failed", exc.title
+    else:
+        state, error = "interrupted", getattr(exc, "title", "本轮执行中断，可以恢复")
+    async with get_sessionmaker()() as db:
+        try:
+            await run.ready(db, hold=True)
+            await run.end(db, state, error)
+            await db.commit()
+        except RunStopped:
+            pass
+
+
+async def run_forever(stop: asyncio.Event) -> None:
+    queue = RabbitMQJobQueue(settings.rabbitmq_url.strip(), settings.job_queue_name + ".project-chat",
+                             prefetch=settings.job_worker_concurrency)
+    try:
+        while not stop.is_set():
+            try:
+                prompts = await load_prompt_versions(get_sessionmaker())
+
+                async def consume(run_id: int, redelivered: bool) -> None:
+                    await handle(run_id, prompts)
+
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(dispatch(queue, stop))
+                    group.create_task(queue.consume(consume))
+            except Exception:
+                log.exception("project_chat_worker_disconnected")
+                await queue.close()
+                await asyncio.sleep(settings.job_poll_interval_s)
+    finally:
+        await queue.close()

@@ -1,20 +1,22 @@
 """项目所有权由路由依赖统一检查，子资源查询再限定 project_id。"""
+import asyncio
 import json
 from datetime import date, datetime
 from typing import Annotated, Literal
-from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from jobcopilot_api.infra.auth import CurrentUserId
 from jobcopilot_api.infra.db import get_session
-from jobcopilot_api.llm.tiers import ReasoningEffort
 from jobcopilot_api.project_memory import PLAN_TEMPLATES, PROGRESS_NAME, PROJECT_GUIDE_V1
-from jobcopilot_api.services import project_coach, project_interview, project_vectors
+from jobcopilot_api.services import project_sessions, project_vectors
 from jobcopilot_api.services.project_search import SemanticSearch
+from jobcopilot_api.services.project_sessions import (
+    MessageInput, RunStatus, SessionEvent, SessionItem, SessionView, TurnInput, rows,
+)
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 Session = Annotated[AsyncSession, Depends(get_session)]
@@ -35,10 +37,6 @@ class DocumentInput(ProjectNoteName):
 class EditInput(BaseModel):
     content: str
     version: int = Field(ge=1)
-
-
-class MessageInput(BaseModel):
-    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20000)]
 
 
 MEMORY_NAMES = {"AGENTS.md", PROGRESS_NAME, *PLAN_TEMPLATES}
@@ -73,6 +71,7 @@ async def create_project(payload: ProjectInput, session: Session, user_id: Curre
         INSERT INTO coach_documents(project_id,name,content,coach_memory)
         VALUES (:project,'AGENTS.md',:content,true)
     """), {"project": project_id, "content": PROJECT_GUIDE_V1})
+    await project_sessions.create_session(session, project_id, default=True)
     await session.commit()
     return {"id": project_id, "name": payload.name}
 
@@ -123,7 +122,7 @@ async def create_document(payload: DocumentInput, project: Project, session: Ses
 
 @router.get("/{project_id}/legacy-notes")
 async def available_notes(project: Project, session: Session, user_id: CurrentUserId):
-    return await project_coach.rows(session, """SELECT id,folder_path,title FROM notes
+    return await rows(session, """SELECT id,folder_path,title FROM notes
         WHERE user_id=:u AND deleted_at IS NULL ORDER BY folder_path,title,id""", u=user_id)
 
 
@@ -164,19 +163,71 @@ async def search_documents(payload: SemanticSearch, project: Project, session: S
 
 @router.get("/{project_id}/messages")
 async def messages(project: Project, session: Session):
-    rows = await session.execute(text(
-        "SELECT id, role, content, interview_id, interview_action FROM coach_messages WHERE project_id=:project ORDER BY id"
-    ), {"project": project})
-    return rows.mappings().all()
+    session_id = await project_sessions.get_default(session, project)
+    return await project_sessions.messages(session, session_id)
 
 
 @router.post("/{project_id}/messages", status_code=201)
 async def add_message(payload: MessageInput, project: Project, session: Session):
+    session_id = await project_sessions.get_default(session, project)
+    await project_sessions.require_session(session, project, session_id, lock=True)
+    if await project_sessions.latest_run(session, session_id, open_only=True):
+        raise HTTPException(409, "当前会话还有未完成的回复")
     message_id = await session.scalar(text(
-        "INSERT INTO coach_messages(project_id, content) VALUES (:project, :content) RETURNING id"
-    ), {"project": project, "content": payload.content})
+        "INSERT INTO coach_messages(project_id,session_id,content) VALUES (:project,:session,:content) RETURNING id"
+    ), {"project": project, "session": session_id, "content": payload.content})
+    await project_sessions.add_event(session, session_id, "user_message", {"content": payload.content})
     await session.commit()
     return {"id": message_id, "content": payload.content}
+
+
+@router.get("/{project_id}/sessions", response_model=list[SessionItem])
+async def list_sessions(project: Project, session: Session):
+    return await rows(session, "SELECT id,title FROM coach_sessions WHERE project_id=:p ORDER BY id DESC", p=project)
+
+
+@router.post("/{project_id}/sessions", status_code=201, response_model=SessionItem)
+async def create_session(project: Project, session: Session):
+    saved = await project_sessions.create_session(session, project)
+    await session.commit()
+    return saved
+
+
+@router.get("/{project_id}/sessions/{session_id}", response_model=SessionView)
+async def get_session_view(project: Project, session_id: int, session: Session):
+    await project_sessions.require_session(session, project, session_id)
+    return await project_sessions.session_view(session, session_id)
+
+
+@router.get("/{project_id}/sessions/{session_id}/turns/latest", response_model=RunStatus | None)
+async def get_latest_turn(project: Project, session_id: int, session: Session):
+    await project_sessions.require_session(session, project, session_id)
+    return await project_sessions.latest_run(session, session_id)
+
+
+@router.post("/{project_id}/sessions/{session_id}/turns", status_code=202, response_model=RunStatus)
+async def submit_turn(payload: TurnInput, project: Project, session_id: int, session: Session):
+    run = await project_sessions.queue_turn(session, project, session_id, payload)
+    await session.commit()
+    return run
+
+
+@router.post("/{project_id}/sessions/{session_id}/turns/{run_id}/{action}", response_model=RunStatus)
+async def control_turn(project: Project, session_id: int, run_id: int,
+                       action: Literal["pause", "resume"], session: Session):
+    await project_sessions.require_session(session, project, session_id)
+    run = await project_sessions.control_turn(session, session_id, run_id, action)
+    await session.commit()
+    return run
+
+
+@router.get("/{project_id}/sessions/{session_id}/log", response_model=list[SessionEvent])
+async def session_log(project: Project, session_id: int, session: Session,
+                      before: int | None = Query(default=None, ge=1), limit: int = Query(default=25, ge=1, le=50)):
+    await project_sessions.require_session(session, project, session_id)
+    return await rows(session, """SELECT id,run_id,kind,data,created_at FROM coach_session_events
+        WHERE session_id=:id AND (CAST(:before AS bigint) IS NULL OR id<:before)
+        ORDER BY id DESC LIMIT :limit""", id=session_id, before=before, limit=limit)
 
 
 class Target(BaseModel):
@@ -194,14 +245,6 @@ class ResumeInput(BaseModel):
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
     content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100000)]
     updated_at: datetime | None = None
-
-
-class TurnInput(MessageInput):
-    turn_id: UUID
-    mode: Literal["auto", "plan", "chat", "resume", "start", "answer", "finish"] = "chat"
-    interview_id: UUID | None = None
-    reply_to: int | None = None
-    reasoning_effort: ReasoningEffort | None = None
 
 
 class JobDescription(BaseModel):
@@ -252,14 +295,14 @@ async def edit_job_description(job_id: int, payload: JobDescriptionEdit, project
 
 @router.get("/{project_id}/sources")
 async def project_sources(project: Project, session: Session, user_id: CurrentUserId):
-    state = (await project_coach.rows(session, """
+    state = (await rows(session, """
         SELECT resume_id,targets,EXISTS (
             SELECT 1 FROM coach_documents WHERE project_id=:p AND NOT coach_memory
                 AND content ~ '[^[:space:]]'
         ) AS has_notes FROM coach_projects WHERE id=:p
     """, p=project))[0]
     for key, table in [("jobs", "jds"), ("resumes", "resumes")]:
-        state[key] = await project_coach.rows(session,
+        state[key] = await rows(session,
             f"SELECT id, title FROM {table} WHERE user_id=:u AND deleted_at IS NULL ORDER BY id DESC",
             u=user_id)
     available_jobs = {job["id"] for job in state["jobs"]}
@@ -272,7 +315,7 @@ async def project_sources(project: Project, session: Session, user_id: CurrentUs
 @router.put("/{project_id}/sources")
 async def select_sources(payload: SourcesInput, project: Project, session: Session, user_id: CurrentUserId):
     ids = [t.jd_id for t in payload.targets]
-    visible = await project_coach.rows(session, """SELECT id FROM jds WHERE user_id=:u
+    visible = await rows(session, """SELECT id FROM jds WHERE user_id=:u
         AND deleted_at IS NULL AND id=ANY(CAST(:ids AS bigint[]))""", u=user_id, ids=ids)
     if len(visible) != len(ids) or sum(t.priority for t in payload.targets) > 1:
         raise HTTPException(422, "岗位选择无效")
@@ -299,7 +342,7 @@ async def new_resume(payload: ResumeInput, project: Project, session: Session, u
 
 @router.get("/{project_id}/resumes/{resume_id}")
 async def get_resume(resume_id: int, project: Project, session: Session, user_id: CurrentUserId):
-    data = await project_coach.rows(session, """SELECT id, title, content_md AS content, updated_at
+    data = await rows(session, """SELECT id, title, content_md AS content, updated_at
         FROM resumes WHERE id=:id AND user_id=:u AND deleted_at IS NULL""", id=resume_id, u=user_id)
     if not data:
         raise HTTPException(404, "找不到简历")
@@ -324,24 +367,21 @@ async def update_resume(resume_id: int, payload: ResumeInput, project: Project,
 
 
 @router.post("/{project_id}/turns")
-async def coach_turn(payload: TurnInput, project: Project, session: Session, user_id: CurrentUserId,
-                     request: Request):
-    if payload.mode == "auto":
-        prior = await project_coach.saved_turn(session, project, payload.turn_id)
-        if prior:
-            return prior
-        prompt = request.app.state.prompt_versions[("project_coach", "v1.2.1")]
-        payload = await project_interview.resolve_mode(session, project, user_id, payload, prompt)
-    if payload.mode in ("start", "answer", "finish"):
-        prompt = request.app.state.prompt_versions[("project_coach", "v1.2.0")]
-        return await project_interview.run(session, project, user_id, payload, prompt)
-    prompt = request.app.state.prompt_versions[("project_coach", "v1.3.0")]
-    for attempt in range(2):
-        try:
-            return await project_coach.coach(session, project, user_id, payload.turn_id,
-                                             payload.content, payload.mode, prompt,
-                                             reasoning_effort=payload.reasoning_effort)
-        except HTTPException as exc:
-            if exc.status_code != 409 or attempt:
-                raise
-            await session.rollback()
+async def coach_turn(payload: TurnInput, project: Project, session: Session):
+    """兼容原项目对话接口，新界面通过会话接口提交并查询进度。"""
+    session_id = await project_sessions.get_default(session, project)
+    prior = await project_sessions.saved_turn(session, session_id, payload.turn_id)
+    if prior:
+        return prior
+    run = await project_sessions.queue_turn(session, project, session_id, payload)
+    token = run["turn_id"]
+    await session.commit()
+    while run["state"] in ("queued", "running", "pausing"):
+        await asyncio.sleep(0.5)
+        run = (await rows(session, """SELECT id,state,error FROM coach_turn_runs
+            WHERE id=:id AND session_id=:session""", id=run["id"], session=session_id))[0]
+        await session.commit()
+    if run["state"] == "succeeded":
+        return await project_sessions.saved_turn(session, session_id, token)
+    raise HTTPException(503 if run["state"] in ("paused", "interrupted") else 502,
+                        run["error"] or "此轮已暂停，请打开项目会话继续")

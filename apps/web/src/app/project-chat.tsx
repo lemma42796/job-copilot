@@ -1,0 +1,347 @@
+'use client';
+
+import { useEffect, useRef, useState } from 'react';
+import { ArrowUp, Mic, Play, Square, X } from 'lucide-react';
+import { jsonFetch } from '@/lib/api';
+import type { components } from '@jobcopilot/schemas';
+
+type SessionView = components['schemas']['SessionView'];
+type Run = components['schemas']['RunStatus'];
+type SessionEvent = components['schemas']['SessionEvent'];
+export type SessionItem = components['schemas']['SessionItem'];
+export type ReasoningEffort = 'low' | 'medium' | 'xhigh';
+type Mode = 'auto' | 'chat' | 'plan' | 'resume';
+
+const coachActions = [
+  { label: '简历分析', mode: 'resume', content: '请结合当前目标岗位分析我的简历。' },
+  { label: '备考咨询', mode: 'chat', content: '请结合我的岗位、简历和笔记，告诉我备考时应该优先关注哪些问题。' },
+  { label: '制定复习计划', mode: 'plan', content: '请根据当前岗位、简历和项目笔记，制定或更新复习计划。' },
+] as const;
+
+const effortLabels = { low: '低', medium: '中', xhigh: '极高' } as const;
+const statusLabels: Record<Run['state'], string> = {
+  queued: '等待执行…',
+  running: '正在生成回复…',
+  pausing: '正在保存当前步骤…',
+  paused: '已暂停，可以点击播放或输入“继续”。',
+  interrupted: '本轮执行中断，可以点击播放或输入“继续”。',
+  succeeded: '',
+  failed: '本轮执行失败。',
+};
+const resumeCommands = new Set(['继续', '恢复', '继续思考', '恢复思考', '请继续', '请恢复']);
+function isResume(text: string) {
+  return resumeCommands.has(text.trim().replace(/^[。！!？?，,]+|[。！!？?，,]+$/g, '').trim());
+}
+
+type SpeechResult = { results: ArrayLike<ArrayLike<{ transcript: string }>> };
+type SpeechRecognition = {
+  lang: string;
+  onresult: ((event: SpeechResult) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  abort: () => void;
+};
+type SpeechWindow = Window & {
+  SpeechRecognition?: new () => SpeechRecognition;
+  webkitSpeechRecognition?: new () => SpeechRecognition;
+};
+
+function speechRecognition() {
+  const browser = window as SpeechWindow;
+  return browser.SpeechRecognition ?? browser.webkitSpeechRecognition;
+}
+
+function VoiceResume({ onResume }: { onResume: (transcript: string) => void }) {
+  const [available, setAvailable] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [error, setError] = useState('');
+  const recognition = useRef<SpeechRecognition | null>(null);
+  useEffect(() => {
+    setAvailable(Boolean(speechRecognition()));
+    return () => {
+      const instance = recognition.current;
+      if (instance) {
+        instance.onresult = instance.onerror = instance.onend = null;
+        instance.abort();
+      }
+    };
+  }, []);
+  function listen() {
+    const Recognition = speechRecognition();
+    if (!Recognition || listening) return;
+    setError('');
+    const instance = new Recognition();
+    recognition.current = instance;
+    instance.lang = 'zh-CN';
+    instance.onresult = event => {
+      const transcript = event.results[0]?.[0]?.transcript ?? '';
+      if (isResume(transcript)) onResume(transcript);
+      else setError('请说“继续”或“恢复”。');
+    };
+    instance.onerror = () => setError('语音识别不可用，可以直接输入“继续”。');
+    instance.onend = () => { recognition.current = null; setListening(false); };
+    try {
+      instance.start();
+      setListening(true);
+    } catch {
+      recognition.current = null;
+      setError('无法启动语音识别，可以直接输入“继续”。');
+    }
+  }
+  if (!available) return null;
+  return <>
+    {error && <span role="status" className="text-xs text-muted">{error}</span>}
+    <button type="button" className="rounded-full p-2 hover:bg-input" aria-label="语音恢复"
+      title={listening ? '正在听…' : '说“继续”以恢复'} disabled={listening} onClick={listen}>
+      <Mic size={18} className={listening ? 'text-danger' : undefined} />
+    </button>
+  </>;
+}
+
+export function ProjectChat({ path, sourcesReady, reasoningEffort, onReasoningEffortChange, onTurnFinished, onTurnOpen }: {
+  path: string;
+  sourcesReady: boolean;
+  reasoningEffort: ReasoningEffort;
+  onReasoningEffortChange: (effort: ReasoningEffort) => void;
+  onTurnFinished: () => void;
+  onTurnOpen: (open: boolean) => void;
+}) {
+  const [view, setView] = useState<SessionView>();
+  const [message, setMessage] = useState('');
+  const [action, setAction] = useState('');
+  const [error, setError] = useState('');
+  const [connectionError, setConnectionError] = useState(false);
+  const scroll = useRef<HTMLDivElement>(null);
+  const actionRef = useRef(false);
+  const request = useRef<{ content: string; mode: Mode; id: string } | null>(null);
+  const actionRevision = useRef(0);
+  const current = view?.run;
+  const runId = current?.id;
+  const state = current?.state;
+  const isActive = state === 'queued' || state === 'running';
+  const canResume = state === 'paused' || state === 'pausing' || state === 'interrupted';
+  const open = isActive || canResume;
+  const latestInterview = view?.messages.filter(item => item.interview_id).at(-1);
+  const interview = latestInterview?.interview_action !== 'finish' ? latestInterview : undefined;
+  const pendingContent = current && state !== 'succeeded' ? current.content : '';
+  const ready = Boolean(view);
+  useEffect(() => {
+    onTurnOpen(open || Boolean(action));
+    return () => onTurnOpen(false);
+  }, [open, action, onTurnOpen]);
+  useEffect(() => {
+    if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+  }, [view?.messages, pendingContent]);
+  useEffect(() => {
+    if (action) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const abort = new AbortController();
+    const revision = actionRevision.current;
+    async function poll() {
+      try {
+        const latest = ready ? await jsonFetch<Run | null>(path + '/turns/latest', { signal: abort.signal }) : null;
+        if (stopped || revision !== actionRevision.current) return;
+        if (!ready || (latest?.id !== runId) || (latest?.state === 'succeeded' && state !== 'succeeded')) {
+          const updated = await jsonFetch<SessionView>(path, { signal: abort.signal });
+          if (stopped || revision !== actionRevision.current) return;
+          const submitted = request.current;
+          if (submitted && submitted.id === updated.run?.turn_id) {
+            request.current = null;
+            if (submitted.mode === 'auto') setMessage(current => current === submitted.content ? '' : current);
+            setError('');
+          }
+          setView(updated);
+          if (updated.run?.state === 'succeeded' && (ready || runId)) onTurnFinished();
+        } else if (latest?.state !== state) {
+          setView(previous => previous ? { ...previous, run: latest } : previous);
+        }
+        setConnectionError(false);
+      } catch {
+        if (!stopped && revision === actionRevision.current) setConnectionError(true);
+      } finally {
+        if (!stopped) timer = setTimeout(poll, open ? 1000 : 3000);
+      }
+    }
+    void poll();
+    return () => { stopped = true; abort.abort(); clearTimeout(timer); };
+  }, [path, ready, runId, state, open, action, onTurnFinished]);
+
+  async function updateRun(label: string, fetchRun: () => Promise<Run>, after?: () => void) {
+    if (actionRef.current) return;
+    actionRef.current = true;
+    actionRevision.current += 1;
+    setAction(label);
+    setError('');
+    try {
+      const saved = await fetchRun();
+      after?.();
+      if (saved.state === 'succeeded') {
+        setView(await jsonFetch<SessionView>(path));
+        onTurnFinished();
+      } else {
+        setView(previous => previous ? { ...previous, run: saved } : previous);
+      }
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      actionRef.current = false;
+      setAction('');
+    }
+  }
+
+  async function send(content: string, mode: Mode) {
+    if (!view || !content.trim() || actionRef.current) return;
+    if (open && (!canResume || mode !== 'auto' || !isResume(content))) return;
+    if (request.current?.content !== content || request.current.mode !== mode) {
+      request.current = { content, mode, id: crypto.randomUUID() };
+    }
+    const id = request.current.id;
+    await updateRun('正在提交…', () => jsonFetch<Run>(path + '/turns', {
+      method: 'POST',
+      body: JSON.stringify({
+        content, mode, turn_id: id, reasoning_effort: reasoningEffort,
+        interview_id: interview?.interview_id, reply_to: interview?.id,
+      }),
+    }), () => {
+      request.current = null;
+      if (mode === 'auto') setMessage(current => current === content ? '' : current);
+    });
+  }
+
+  function control(kind: 'pause' | 'resume') {
+    if (!current) return;
+    void updateRun(kind === 'pause' ? '正在暂停…' : '正在恢复…',
+      () => jsonFetch<Run>(path + '/turns/' + current.id + '/' + kind, { method: 'POST' }));
+  }
+  const visibleStatus = action || (state ? statusLabels[state] : '');
+  return <>
+    <div ref={scroll} className="min-h-0 flex-1 overflow-y-auto px-5">
+      <div className="mx-auto flex min-h-full max-w-3xl flex-col justify-end gap-6 py-6">
+        {!view?.messages.length && !pendingContent && <p className="my-auto text-center text-2xl font-medium">
+          {view ? '今天想练什么？' : '正在读取对话…'}
+        </p>}
+        {view?.messages.map(item => <div key={item.id} aria-label={item.role === 'user' ? '我' : '教练'}
+          className={'whitespace-pre-wrap break-words leading-7 ' + (item.role === 'user'
+            ? 'max-w-[85%] self-end rounded-3xl bg-input px-5 py-2.5' : 'w-full')}>{item.content}</div>)}
+        {pendingContent && <div className="max-w-[85%] self-end whitespace-pre-wrap break-words rounded-3xl bg-input px-5 py-2.5">
+          {pendingContent}
+        </div>}
+        {visibleStatus && <p role="status" className="text-sm text-muted">{visibleStatus}</p>}
+      </div>
+    </div>
+    <div className="mx-auto w-full max-w-3xl px-4 pb-5">
+      {connectionError && <p role="status" className="mb-2 text-sm text-muted">连接中断，正在重连…</p>}
+      {(error || current?.error) && <p role="alert" className="mb-2 text-sm text-danger">{error || current?.error}</p>}
+      {sourcesReady && !interview && !open && <div className="mb-3 space-y-2">
+        <p className="text-sm text-muted">简历、岗位说明和笔记已准备好。想先做什么？</p>
+        <div className="flex flex-wrap gap-2">
+          {coachActions.map(item => <button key={item.mode} type="button"
+            className="rounded-lg border border-border px-3 py-2 text-sm disabled:opacity-50"
+            disabled={Boolean(action) || !view} onClick={() => void send(item.content, item.mode)}>
+            {item.label}
+          </button>)}
+        </div>
+      </div>}
+      <form className="flex flex-col gap-2 rounded-3xl border border-border bg-surface p-3 shadow-apple"
+        onSubmit={event => { event.preventDefault(); void send(message, 'auto'); }}>
+        <textarea rows={2} aria-label="项目消息"
+          placeholder={canResume ? '输入“继续”以恢复本轮…' : interview ? '回答面试官…' : '给面试教练发消息…'}
+          className="w-full resize-none px-2 py-1 outline-none" value={message}
+          maxLength={20000} disabled={isActive || Boolean(action)} onChange={event => setMessage(event.target.value)}
+          onKeyDown={event => {
+            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+              event.preventDefault();
+              void send(message, 'auto');
+            }
+          }} />
+        <div className="flex items-center justify-end gap-2">
+          <label className="inline-flex items-center gap-2 rounded-lg bg-input px-3 py-1.5 text-sm text-muted focus-within:ring-2 focus-within:ring-accent/50">
+            思考强度
+            <select value={reasoningEffort} disabled={open || Boolean(action)}
+              className="cursor-pointer bg-transparent font-medium text-foreground outline-none disabled:cursor-default"
+              onChange={event => onReasoningEffortChange(event.target.value as ReasoningEffort)}>
+              {Object.entries(effortLabels).map(([value, label]) =>
+                <option key={value} value={value}>{label}</option>)}
+            </select>
+          </label>
+          {canResume && !action && <VoiceResume onResume={text => void send(text, 'auto')} />}
+          {open ? <button type="button" aria-label={canResume ? '恢复思考' : '暂停思考'}
+            title={canResume ? '恢复思考' : '暂停思考'}
+            className="flex size-10 items-center justify-center rounded-full bg-accent text-white disabled:opacity-40"
+            disabled={Boolean(action)} onClick={() => {
+              if (canResume && isResume(message)) void send(message, 'auto');
+              else control(canResume ? 'resume' : 'pause');
+            }}>
+            {canResume ? <Play size={16} fill="currentColor" /> : <Square size={14} fill="currentColor" />}
+          </button> : <button type="submit" aria-label="发送" title="发送"
+            className="flex size-10 items-center justify-center rounded-full bg-accent text-white disabled:opacity-40"
+            disabled={!view || !message.trim() || Boolean(action)}><ArrowUp size={20} /></button>}
+        </div>
+      </form>
+    </div>
+  </>;
+}
+
+const eventLabels: Record<string, string> = {
+  user_message: '用户消息', assistant_message: '教练回复', user_control: '用户指令',
+  tool_started: '工具调用', tool_result: '工具结果',
+  model_result: '模型结果', history_summary: '历史摘要', project_snapshot: '项目版本',
+  queued: '等待执行', running: '开始执行', pausing: '正在暂停', paused: '已暂停',
+  interrupted: '执行中断', succeeded: '完成', failed: '失败',
+};
+
+export function SessionLog({ path, onClose }: { path: string; onClose: () => void }) {
+  const [events, setEvents] = useState<SessionEvent[]>([]);
+  const [more, setMore] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  async function load(before?: number, signal?: AbortSignal) {
+    setLoading(true);
+    setError('');
+    try {
+      const page = await jsonFetch<SessionEvent[]>(path + '/log' + (before ? '?before=' + before : ''), { signal });
+      setEvents(previous => before ? [...previous, ...page] : page);
+      setMore(page.length === 25);
+    } catch (err) {
+      if (!signal?.aborted) setError(String(err));
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }
+  useEffect(() => {
+    const abort = new AbortController();
+    void load(undefined, abort.signal);
+    return () => abort.abort();
+  }, [path]);
+  return <aside className="absolute inset-y-0 right-0 z-10 w-full max-w-md overflow-y-auto border-l border-border bg-surface p-4 shadow-apple">
+    <header className="mb-4 flex items-center justify-between">
+      <h2 className="font-semibold">会话日志</h2>
+      <div className="flex items-center gap-2">
+        <button type="button" className="rounded-lg px-2 py-1 text-sm hover:bg-input" disabled={loading}
+          onClick={() => void load()}>刷新</button>
+        <button type="button" className="rounded-lg p-2 hover:bg-input" aria-label="关闭会话日志"
+          onClick={onClose}><X size={18} /></button>
+      </div>
+    </header>
+    {error && <p role="alert" className="mb-3 text-sm text-danger">{error}</p>}
+    {loading && !events.length && <p role="status" className="text-sm text-muted">读取中…</p>}
+    {!loading && !error && !events.length && <p className="text-sm text-muted">暂无记录。</p>}
+    <div className="space-y-2">
+      {events.map(event => <details key={event.id} className="rounded-lg border border-border p-2 text-sm">
+        <summary className="cursor-pointer break-all">
+          {eventLabels[event.kind] ?? event.kind}
+          {typeof event.data.tool === 'string' && ' · ' + event.data.tool}
+          {event.run_id != null && <span className="text-muted"> · 回合 {event.run_id}</span>}
+        </summary>
+        <pre className="mt-2 whitespace-pre-wrap break-all text-xs">
+          {event.data.imported !== true && new Date(event.created_at).toLocaleString() + '\n'}
+          {JSON.stringify(event.data, null, 2)}
+        </pre>
+      </details>)}
+    </div>
+    {more && <button type="button" className="mt-3 rounded-lg border border-border px-3 py-2 text-sm" disabled={loading}
+      onClick={() => void load(events.at(-1)?.id)}>加载更早记录</button>}
+  </aside>;
+}

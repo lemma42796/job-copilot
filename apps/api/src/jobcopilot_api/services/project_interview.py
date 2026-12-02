@@ -1,43 +1,36 @@
-import json
 from typing import Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from jobcopilot_api.infra.llm import get_llm_client
-from jobcopilot_api.infra.prompts import render_user
 from jobcopilot_api.llm.tiers import Tier
 from jobcopilot_api.project_memory import PROGRESS_NAME, PROGRESS_TEMPLATE
-from jobcopilot_api.services.billing_service import assert_can_spend
-from jobcopilot_api.services.project_coach import rows, saved_turn
+from jobcopilot_api.services.project_context import fit_prompt, session_history
+from jobcopilot_api.services.project_sessions import rows, saved_turn
+from jobcopilot_api.services.project_turn import TurnRun
 
 
 class Intent(BaseModel):
     action: Literal["start", "answer", "finish", "chat", "plan"]
 
 
-async def resolve_mode(db, project, owner, payload, prompt):
-    recent = await rows(db, """SELECT role, content FROM coach_messages WHERE project_id=:p
-        ORDER BY id DESC LIMIT 4""", p=project)
+async def resolve_mode(db, run: TurnRun, payload, prompt):
+    recent = await rows(db, """SELECT role, content FROM coach_messages WHERE session_id=:s
+        ORDER BY id DESC LIMIT 4""", s=run.session_id)
     latest = await rows(db, """SELECT id, interview_id, interview_action FROM coach_messages
-        WHERE project_id=:p AND interview_id IS NOT NULL ORDER BY id DESC LIMIT 1""", p=project)
+        WHERE session_id=:s AND interview_id IS NOT NULL ORDER BY id DESC LIMIT 1""", s=run.session_id)
     active = latest[0] if latest and latest[0]["interview_action"] != "finish" else None
     if (active["id"] if active else None) != payload.reply_to:
         raise HTTPException(409, "项目对话已更新，请刷新后继续")
     context = dict(in_interview=bool(active), history=list(reversed(recent)), message=payload.content)
-    await db.commit()
-    await assert_can_spend(owner)
-    result = await get_llm_client().complete(
-        feature="project_coach", tier=Tier.CHEAP, user_id=owner, related_id=project,
-        related_entity="coach_project", system=prompt.system, temperature=0,
+    intent = await run.model(db, "intent", Intent, tier=Tier.CHEAP, system=prompt.system,
         reasoning_effort=payload.reasoning_effort,
-        user=render_user(prompt.user_template, context=json.dumps(context, ensure_ascii=False)),
-        response_schema=Intent, prompt_version_id=prompt.id)
+        user=await fit_prompt(db, run, prompt, context), prompt_version_id=prompt.id)
     allowed = ("answer", "finish") if active else ("chat", "plan", "start")
-    if not isinstance(result.parsed, Intent) or result.parsed.action not in allowed:
+    if intent.action not in allowed:
         raise HTTPException(502, "无法判断本轮意图，请重试")
-    return payload.model_copy(update={"mode": result.parsed.action})
+    return payload.model_copy(update={"mode": intent.action})
 
 
 class Question(BaseModel):
@@ -56,14 +49,13 @@ class Report(BaseModel):
     review: str = Field(min_length=1)
 
 
-async def run(db, project, owner, payload, prompt):
-    prior = await saved_turn(db, project, payload.turn_id)
-    if prior:
-        return prior
+async def conduct(db, run: TurnRun, payload, prompt):
+    project, owner = run.project_id, run.owner
     state = (await rows(db, """SELECT name, revision, targets FROM coach_projects
         WHERE id=:p AND user_id=:u""", p=project, u=owner))[0]
+    await run.check_revision(db, state["revision"])
     latest = await rows(db, """SELECT id, interview_id, interview_action FROM coach_messages
-        WHERE project_id=:p AND interview_id IS NOT NULL ORDER BY id DESC LIMIT 1""", p=project)
+        WHERE session_id=:s AND interview_id IS NOT NULL ORDER BY id DESC LIMIT 1""", s=run.session_id)
     active = latest and latest[0]["interview_action"] != "finish"
     action = payload.mode
     if action == "start":
@@ -74,9 +66,11 @@ async def run(db, project, owner, payload, prompt):
         if not active or latest[0]["id"] != payload.reply_to or latest[0]["interview_id"] != payload.interview_id:
             raise HTTPException(409, "面试进度已更新，请刷新后继续")
         session_id = payload.interview_id
-    history = await rows(db, """SELECT role, content, interview_action FROM coach_messages
-        WHERE project_id=:p AND interview_id=:sid ORDER BY id""", p=project, sid=session_id)
-    answers = [m["content"] for m in history if m["role"] == "user" and m["interview_action"] == "answer"]
+    answers = []
+    if action == "finish":
+        answers = [m["content"] for m in await rows(db, """SELECT content FROM coach_messages
+            WHERE session_id=:s AND interview_id=:sid AND role='user' AND interview_action='answer'
+            ORDER BY id""", s=run.session_id, sid=session_id)]
     review = None
     if action == "finish" and not answers:
         reply = "本场尚未作答，已结束面试。"
@@ -86,20 +80,15 @@ async def run(db, project, owner, payload, prompt):
         targets = {t["jd_id"]: t for t in state["targets"]}
         jobs = await rows(db, """SELECT id,title,raw_text FROM jds WHERE user_id=:u
             AND deleted_at IS NULL AND id=ANY(CAST(:ids AS bigint[]))""", u=owner, ids=list(targets))
+        summary, history = await session_history(db, run, interview_id=session_id)
         context = dict(action=action, project=state["name"], requirements=requirements,
-                       jobs=[{**targets[j["id"]], **j} for j in jobs], history=history, message=payload.content)
-        await db.commit()
-        await assert_can_spend(owner)
+                       jobs=[{**targets[j["id"]], **j} for j in jobs], history=history,
+                       history_summary=summary, message=payload.content)
         schema = Report if action == "finish" else Question
-        result = await get_llm_client().complete(
-            feature="project_coach", tier=Tier.STANDARD, user_id=owner, related_id=project,
-            related_entity="coach_project", system=prompt.system, temperature=0.2,
+        response = await run.model(db, "interview", schema, tier=Tier.STANDARD,
+            system=prompt.system, temperature=0.2,
             reasoning_effort=payload.reasoning_effort,
-            user=render_user(prompt.user_template, context=json.dumps(context, ensure_ascii=False)),
-            response_schema=schema, prompt_version_id=prompt.id)
-        response = result.parsed
-        if not isinstance(response, schema):
-            raise HTTPException(502, "面试回复格式异常，请重试")
+            user=await fit_prompt(db, run, prompt, context), prompt_version_id=prompt.id)
         if isinstance(response, Report):
             lines = []
             for item in response.criteria:
@@ -110,15 +99,13 @@ async def run(db, project, owner, payload, prompt):
             reply = "\n\n".join([*lines, f"建议复习：{review}"])
         else:
             reply = response.question
-    changed = await db.scalar(text("""UPDATE coach_projects SET revision=revision+1
-        WHERE id=:p AND user_id=:u AND revision=:rev RETURNING id"""),
-        {"p": project, "u": owner, "rev": state["revision"]})
-    if changed is None:
-        prior = await saved_turn(db, project, payload.turn_id)
-        if prior:
-            return prior
-        raise HTTPException(409, "项目已更新，请刷新后重试")
+    await run.ready(db, hold=True)
     if review:
+        changed = await db.scalar(text("""UPDATE coach_projects SET revision=revision+1
+            WHERE id=:p AND user_id=:u AND revision=:rev RETURNING id"""),
+            {"p": project, "u": owner, "rev": state["revision"]})
+        if changed is None:
+            raise HTTPException(409, "项目已更新，请刷新后重试")
         await db.execute(text("""
             INSERT INTO coach_documents(project_id,name,content,coach_memory)
             VALUES (:p,:name,:template || :review,true)
@@ -129,9 +116,8 @@ async def run(db, project, owner, payload, prompt):
               "review": "\n\n- 模拟面试待复习：" + review})
     for role, content in (("user", payload.content), ("assistant", reply)):
         await db.execute(text("""INSERT INTO coach_messages
-            (project_id,turn_id,role,content,interview_id,interview_action)
-            VALUES (:p,:token,:role,:content,:sid,:action)"""),
-            dict(p=project, token=payload.turn_id, role=role, content=content, sid=session_id, action=action))
-    turn = await saved_turn(db, project, payload.turn_id)
-    await db.commit()
-    return turn
+            (project_id,session_id,turn_id,role,content,interview_id,interview_action)
+            VALUES (:p,:session,:token,:role,:content,:sid,:action)"""),
+            dict(p=project, session=run.session_id, token=run.token, role=role, content=content,
+                 sid=session_id, action=action))
+    return await saved_turn(db, run.session_id, run.token)

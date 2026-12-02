@@ -1,12 +1,14 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUp, FolderOpen, SquarePen, X } from 'lucide-react';
+import { FolderOpen, List, Plus, SquarePen, X } from 'lucide-react';
 import { jsonFetch } from '@/lib/api';
 import { getStoredSession } from '@/lib/auth';
 
 import { ImportNote } from './import-note';
+import { ProjectChat, SessionLog } from './project-chat';
+import type { ReasoningEffort, SessionItem } from './project-chat';
 import { ProjectSources } from './project-sources';
 
 type Item = { id: number; name: string };
@@ -16,17 +18,7 @@ const indexLabels = {
 };
 type IndexStatus = { version: number; index_state: keyof typeof indexLabels };
 type Document = Item & IndexStatus & { content: string };
-type Message = { id: number; role: string; content: string; interview_id?: string; interview_action?: string };
 type SourcesStatus = { resume_id: number | null; targets: unknown[]; has_notes: boolean };
-type CoachMode = 'auto' | 'chat' | 'plan' | 'resume';
-const coachActions = [
-  { label: '简历分析', mode: 'resume', content: '请结合当前目标岗位分析我的简历。' },
-  { label: '备考咨询', mode: 'chat', content: '请结合我的岗位、简历和笔记，告诉我备考时应该优先关注哪些问题。' },
-  { label: '制定复习计划', mode: 'plan', content: '请根据当前岗位、简历和项目笔记，制定或更新复习计划。' },
-] as const;
-const reasoningEffortLabels = { low: '低', medium: '中', xhigh: '极高' } as const;
-type ReasoningEffort = keyof typeof reasoningEffortLabels;
-
 function reasoningEffortStorageKey() {
   const email = getStoredSession()?.email?.trim().toLowerCase();
   return email ? `jobcopilot.reasoning-effort:${email}` : 'jobcopilot.reasoning-effort';
@@ -42,7 +34,7 @@ function useResource<T>(path: string, generation = 0) {
   useEffect(() => {
     let active = true;
     jsonFetch<T>(path)
-      .then(value => { if (active) setData(value); })
+      .then(value => { if (active) { setData(value); setError(''); } })
       .catch(err => { if (active) setError(String(err)); });
     return () => { active = false; };
   }, [path, generation]);
@@ -122,51 +114,57 @@ function Workspace({ project, reasoningEffort, onReasoningEffortChange }: {
 }) {
   const base = '/api/projects/' + project.id;
   const docs = useResource<Item[]>(base + '/documents');
-  const messages = useResource<Message[]>(base + '/messages');
+  const [generation, refresh] = useState(0);
+  const [sessionGeneration, refreshSessions] = useState(0);
+  const sessions = useResource<SessionItem[]>(base + '/sessions', sessionGeneration);
+  const [sessionId, setSessionId] = useState<number>();
+  const current = sessions.data?.find(item => item.id === sessionId) ?? sessions.data?.[0];
+  const sessionPath = current ? base + '/sessions/' + current.id : undefined;
+  const [creatingSession, setCreatingSession] = useState(false);
   const [sourcesGeneration, refreshSources] = useState(0);
   const sources = useResource<SourcesStatus>(base + '/sources', sourcesGeneration);
   const sourcesReady = sources.data?.resume_id != null && sources.data.targets.length > 0 && sources.data.has_notes;
   const sourcesSaved = () => refreshSources(n => n + 1);
   const [selected, select] = useState<number>();
-  const [message, setMessage] = useState('');
-  const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [turnOpen, setTurnOpen] = useState(false);
   const [error, setError] = useState('');
-  const retry = useRef<{ content: string; mode: string; id: string } | null>(null);
-  const [generation, refresh] = useState(0);
-  const latest = messages.data?.filter(m => m.interview_id).at(-1);
-  const active = latest && latest.interview_action !== 'finish' ? latest : undefined;
-  const [showFiles, setShowFiles] = useState(false);
-  const [pendingMessage, setPendingMessage] = useState('');
-  const scroll = useRef<HTMLDivElement>(null);
+  const [drawer, setDrawer] = useState<'files' | 'log'>();
   useEffect(() => {
-    if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [messages.data, pendingMessage]);
-  async function send(content: string, mode: CoachMode) {
-    if (!content.trim() || sending) return;
-    setSending(true);
-    setPendingMessage(content);
+    const query = new URLSearchParams(window.location.search);
+    if (query.get('project') === String(project.id) && query.has('session')) {
+      setSessionId(Number(query.get('session')));
+    }
+  }, [project.id]);
+  useEffect(() => {
+    if (sessionId == null && current) setSessionId(current.id);
+  }, [sessionId, current]);
+  function openSession(id: number) {
+    setSessionId(id);
+    setDrawer(undefined);
+    const query = new URLSearchParams({ project: String(project.id), session: String(id) });
+    window.history.replaceState(null, '', '?' + query.toString());
+  }
+  async function newSession() {
+    setCreatingSession(true);
     setError('');
     try {
-      if (retry.current?.content !== content || retry.current.mode !== mode) {
-        retry.current = { content, mode, id: crypto.randomUUID() };
-      }
-      const turn = await jsonFetch<Message[]>(base + '/turns', {
-        method: 'POST',
-        body: JSON.stringify({
-          content, mode, turn_id: retry.current.id, reasoning_effort: reasoningEffort,
-          interview_id: active?.interview_id, reply_to: active?.id,
-        }),
-      });
-      retry.current = null;
-      messages.setData(items => [...(items ?? []).filter(m => !turn.some(t => t.id === m.id)), ...turn]);
-      setPendingMessage('');
-      if (mode === 'auto') setMessage('');
-      docs.setData(await jsonFetch<Item[]>(base + '/documents'));
-      refresh(n => n + 1);
-    } catch (err) { setError(String(err)); }
-    finally { setSending(false); setPendingMessage(''); }
+      const saved = await jsonFetch<SessionItem>(base + '/sessions', { method: 'POST' });
+      sessions.setData(items => [saved, ...(items ?? [])]);
+      openSession(saved.id);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setCreatingSession(false);
+    }
   }
+  const setDocuments = docs.setData;
+  const onTurnFinished = useCallback(() => {
+    refreshSessions(n => n + 1);
+    refresh(n => n + 1);
+    void jsonFetch<Item[]>(base + '/documents').then(setDocuments).catch(err => setError(String(err)));
+  }, [base, setDocuments]);
+
   async function upload(file: File) {
     setUploading(true);
     setError('');
@@ -181,69 +179,35 @@ function Workspace({ project, reasoningEffort, onReasoningEffortChange }: {
     finally { setUploading(false); }
   }
   return <div className="relative flex h-full min-h-0 flex-col">
-    <header className="flex h-14 shrink-0 items-center justify-between gap-2 px-5">
-      <h1 className="truncate font-semibold">{project.name}</h1>
-      <button className="flex items-center gap-2 rounded-lg px-3 py-2 text-sm hover:bg-input"
-        aria-expanded={showFiles} onClick={() => setShowFiles(!showFiles)}>
+    <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-2 px-5 py-2">
+      <h1 className="mr-auto truncate font-semibold">{project.name}</h1>
+      <select aria-label="当前会话" className="max-w-36 truncate rounded-lg bg-input px-2 py-1.5 text-sm sm:max-w-52"
+        disabled={!current} value={current?.id ?? ''} onChange={event => openSession(Number(event.target.value))}>
+        {!current && <option value="">读取会话…</option>}
+        {sessions.data?.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
+      </select>
+      <button type="button" className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-sm hover:bg-input disabled:opacity-40"
+        disabled={creatingSession || !sessions.data} onClick={() => void newSession()}>
+        <Plus size={17} />新会话
+      </button>
+      <button type="button" className="rounded-lg p-2 hover:bg-input" aria-label="会话日志" title="会话日志"
+        disabled={!sessionPath} aria-expanded={drawer === 'log'}
+        onClick={() => setDrawer(drawer === 'log' ? undefined : 'log')}><List size={17} /></button>
+      <button type="button" className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm hover:bg-input"
+        aria-expanded={drawer === 'files'} onClick={() => setDrawer(drawer === 'files' ? undefined : 'files')}>
         <FolderOpen size={17} />项目资料
       </button>
     </header>
-    <div ref={scroll} className="min-h-0 flex-1 overflow-y-auto px-5">
-      <div className="mx-auto flex min-h-full max-w-3xl flex-col justify-end gap-6 py-6">
-        {!messages.data?.length && !pendingMessage && <p className="my-auto text-center text-2xl font-medium">
-          {messages.error || (messages.data ? '今天想练什么？' : '正在读取对话…')}
-        </p>}
-        {messages.data?.map(m => <div key={m.id} aria-label={m.role === 'user' ? '我' : '教练'}
-          className={'whitespace-pre-wrap break-words leading-7 ' + (m.role === 'user'
-            ? 'max-w-[85%] self-end rounded-3xl bg-input px-5 py-2.5' : 'w-full')}>{m.content}</div>)}
-        {pendingMessage && <>
-          <div className="max-w-[85%] self-end whitespace-pre-wrap break-words rounded-3xl bg-input px-5 py-2.5">{pendingMessage}</div>
-          <p role="status" className="text-sm text-muted">正在生成回复…</p>
-        </>}
-      </div>
-    </div>
-    <div className="mx-auto w-full max-w-3xl px-4 pb-5">
-      {(error || docs.error || messages.error || sources.error) && <p role="alert" className="mb-2 text-sm text-danger">{error || docs.error || messages.error || sources.error}</p>}
-      {sourcesReady && !active && <div className="mb-3 space-y-2">
-        <p className="text-sm text-muted">简历、岗位说明和笔记已准备好。想先做什么？</p>
-        <div className="flex flex-wrap gap-2">
-          {coachActions.map(action => <button key={action.mode} type="button"
-            className={field + ' text-sm disabled:opacity-50'} disabled={sending || !messages.data}
-            onClick={() => { setShowFiles(false); void send(action.content, action.mode); }}>
-            {action.label}
-          </button>)}
-        </div>
-      </div>}
-      <form className="flex flex-col gap-2 rounded-3xl border border-border bg-surface p-3 shadow-apple"
-        onSubmit={e => { e.preventDefault(); void send(message, 'auto'); }}>
-        <textarea rows={2} aria-label="项目消息" placeholder={active ? '回答面试官…' : '给面试教练发消息…'}
-          className="w-full resize-none px-2 py-1 outline-none" value={message}
-          maxLength={20000} disabled={sending} onChange={e => setMessage(e.target.value)}
-          onKeyDown={e => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
-              e.preventDefault();
-              if (messages.data) void send(message, 'auto');
-            }
-          }} />
-        <div className="flex items-center justify-end gap-2">
-          <label className="inline-flex items-center gap-2 rounded-lg bg-input px-3 py-1.5 text-sm text-muted focus-within:ring-2 focus-within:ring-accent/50">
-            思考强度
-            <select value={reasoningEffort} disabled={sending}
-              className="cursor-pointer bg-transparent font-medium text-foreground outline-none disabled:cursor-default"
-              onChange={e => onReasoningEffortChange(e.target.value as ReasoningEffort)}>
-              {Object.entries(reasoningEffortLabels).map(([value, label]) =>
-                <option key={value} value={value}>{label}</option>)}
-            </select>
-          </label>
-          <button type="submit" aria-label="发送" className="rounded-full bg-foreground p-2 text-white disabled:opacity-30"
-            disabled={!messages.data || !message.trim() || sending}><ArrowUp size={18} /></button>
-        </div>
-      </form>
-    </div>
-    <aside hidden={!showFiles} className="absolute inset-y-0 right-0 z-10 w-full max-w-md space-y-3 overflow-y-auto border-l border-border bg-surface p-4 shadow-apple">
+    {(error || docs.error || sessions.error || sources.error) &&
+      <p role="alert" className="px-5 text-sm text-danger">{error || docs.error || sessions.error || sources.error}</p>}
+    {sessionPath && <ProjectChat key={sessionPath} path={sessionPath} sourcesReady={sourcesReady}
+      reasoningEffort={reasoningEffort} onReasoningEffortChange={onReasoningEffortChange}
+      onTurnFinished={onTurnFinished} onTurnOpen={setTurnOpen} />}
+    {drawer === 'log' && sessionPath && <SessionLog key={sessionPath} path={sessionPath} onClose={() => setDrawer(undefined)} />}
+    <aside hidden={drawer !== 'files'} className="absolute inset-y-0 right-0 z-10 w-full max-w-md space-y-3 overflow-y-auto border-l border-border bg-surface p-4 shadow-apple">
       <button className="ml-auto block rounded-lg p-2 hover:bg-input" aria-label="关闭项目资料"
-        onClick={() => setShowFiles(false)}><X size={18} /></button>
-      <ProjectSources base={base} pending={sending} onSaved={sourcesSaved} />
+        onClick={() => setDrawer(undefined)}><X size={18} /></button>
+      <ProjectSources base={base} pending={turnOpen} onSaved={sourcesSaved} />
     <section className={panel}>
       <h3 className="font-semibold">项目资料与记忆</h3>
       <ImportNote base={base} onImport={saved => {
@@ -273,7 +237,7 @@ export default function HomePage() {
   useEffect(() => {
     try {
       const saved = window.localStorage.getItem(reasoningEffortStorageKey());
-      if (saved && Object.prototype.hasOwnProperty.call(reasoningEffortLabels, saved)) {
+      if (saved && ['low', 'medium', 'xhigh'].includes(saved)) {
         setReasoningEffort(saved as ReasoningEffort);
       }
     } catch {
