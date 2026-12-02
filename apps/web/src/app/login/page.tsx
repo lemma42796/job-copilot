@@ -10,7 +10,7 @@
  */
 
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import { ApiError, login as loginApi, register as registerApi } from '@/lib/api';
 import { setSession } from '@/lib/auth';
@@ -28,6 +28,22 @@ export default function LoginPage() {
   const [name, setName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const manual = params.get('manual') === '1';
+  useEffect(() => {
+    if (manual || process.env.NODE_ENV !== 'development') return;
+    const controller = new AbortController();
+    async function enterLocalProject() {
+      const response = await fetch('/api/local-session', { method: 'POST', signal: controller.signal });
+      if (!response.ok) return;
+      const { access_token, email } = await response.json();
+      if (controller.signal.aborted) return;
+      setSession(access_token, email);
+      router.replace(next.startsWith('/') && !next.startsWith('//') ? next : '/');
+    }
+    void enterLocalProject().catch(() => {});
+    return () => controller.abort();
+  }, [manual, next, router]);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
