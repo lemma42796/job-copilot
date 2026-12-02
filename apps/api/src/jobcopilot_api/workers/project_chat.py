@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from sqlalchemy import text
 
 from jobcopilot_api.infra.db import get_sessionmaker
+from jobcopilot_api.infra.project_text_pool import ProjectTextPool
 from jobcopilot_api.infra.prompts import load_prompt_versions
 from jobcopilot_api.infra.queue import RabbitMQJobQueue
 from jobcopilot_api.llm.errors import LLMAuthError, LLMSchemaInvalidError
@@ -59,7 +60,7 @@ async def heartbeat(run: TurnRun) -> None:
             log.exception("coach_heartbeat_failed", run_id=run.id)
 
 
-async def handle(run_id, prompts) -> None:
+async def handle(run_id, prompts, text_pool: ProjectTextPool) -> None:
     lease = uuid4()
     async with get_sessionmaker()() as db, db.begin():
         claimed = await rows(db, f"""UPDATE coach_turn_runs r
@@ -88,7 +89,7 @@ async def handle(run_id, prompts) -> None:
             else:
                 messages = await project_coach.coach(db, run, payload.content, payload.mode,
                     prompts[("project_coach", "v1.6.0")], reasoning_effort=payload.reasoning_effort,
-                    images=payload.images)
+                    images=payload.images, text_pool=text_pool)
             # 回复、项目记忆和回合终态在同一事务中提交。
             assistant = messages[-1]
             await add_event(db, run.session_id, "assistant_message",
@@ -125,13 +126,14 @@ async def record_failure(run: TurnRun, exc: Exception) -> None:
 async def run_forever(stop: asyncio.Event) -> None:
     queue = RabbitMQJobQueue(settings.rabbitmq_url.strip(), settings.job_queue_name + ".project-chat",
                              prefetch=settings.job_worker_concurrency)
+    text_pool = ProjectTextPool()
     try:
         while not stop.is_set():
             try:
                 prompts = await load_prompt_versions(get_sessionmaker())
 
                 async def consume(run_id: int, redelivered: bool) -> None:
-                    await handle(run_id, prompts)
+                    await handle(run_id, prompts, text_pool)
 
                 async with asyncio.TaskGroup() as group:
                     group.create_task(dispatch(queue, stop))
@@ -141,4 +143,7 @@ async def run_forever(stop: asyncio.Event) -> None:
                 await queue.close()
                 await asyncio.sleep(settings.job_poll_interval_s)
     finally:
-        await queue.close()
+        try:
+            await queue.close()
+        finally:
+            await text_pool.close()

@@ -1,13 +1,17 @@
 """当前项目的 Markdown 原文检索。"""
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import text
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from jobcopilot_api.infra.project_text_pool import PROJECT_TEXT_POOL_MIN_CHARS, ProjectTextPool
 
 FileName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
 Heading = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -85,6 +89,21 @@ def find_sections(content: str, heading: str) -> list[Section]:
     return sections
 
 
+def _find_sections_in_documents(contents: list[str], heading: str) -> list[list[Section]]:
+    return [find_sections(content, heading) for content in contents]
+
+
+async def find_document_sections(
+    db: AsyncSession, documents: Sequence[RowMapping], heading: str, *, text_pool: ProjectTextPool | None,
+) -> list[list[Section]]:
+    contents = [doc["content"] for doc in documents]
+    if text_pool is not None and sum(map(len, contents)) >= PROJECT_TEXT_POOL_MIN_CHARS:
+        # 等待子进程时释放只读事务占用的连接。
+        await db.commit()
+        return await text_pool.run(_find_sections_in_documents, contents, heading)
+    return _find_sections_in_documents(contents, heading)
+
+
 def excerpt(content: str, req: ReadSection) -> dict:
     start, end = 0, len(content)
     if req.heading:
@@ -128,17 +147,21 @@ async def list_files(db: AsyncSession, project: int, owner: int, req: ListFiles,
     return {"names": names, "next_after": names[-1] if len(page["names"]) > req.limit else None}
 
 
-async def search_notes(db: AsyncSession, project: int, owner: int, req: SearchNotes) -> list[dict]:
+async def search_notes(
+    db: AsyncSession, project: int, owner: int, req: SearchNotes, *, text_pool: ProjectTextPool | None = None,
+) -> list[dict]:
     args = {"project": project, "owner": owner, "name": req.name, "groups": json.dumps(req.groups)}
     # SQL 在原文上做整词串匹配。Python 只为 Markdown 标题提供字符范围。
     documents = OWNED_DOCUMENTS + " AND (CAST(:name AS text) IS NULL OR d.name=:name)"
     scopes = []
     if req.heading:
         result = await db.execute(text("SELECT d.id, d.version, d.content " + documents), args)
-        for doc in result.mappings():
+        matches = result.mappings().all()
+        sections_by_doc = await find_document_sections(db, matches, req.heading, text_pool=text_pool)
+        for doc, sections in zip(matches, sections_by_doc, strict=True):
             scopes.extend({"id": doc["id"], "version": doc["version"], "lo": s.start + 1,
                            "hi": s.end + 1, "heading": " / ".join(s.path)}
-                          for s in find_sections(doc["content"], req.heading))
+                          for s in sections)
         if not scopes:
             return []
     result = await db.execute(text("""
