@@ -30,7 +30,7 @@ from jobcopilot_api.infra.logging import setup_logging  # noqa: E402
 from jobcopilot_api.infra.prompts import load_prompt_versions  # noqa: E402
 from jobcopilot_api.infra.queue import close_queue  # noqa: E402
 from jobcopilot_api.infra.request_id import RequestIDMiddleware  # noqa: E402
-from jobcopilot_api.routers import auth, health, jd, jobs, notes, quiz  # noqa: E402
+from jobcopilot_api.routers import auth, health, jobs, projects, quiz  # noqa: E402
 
 
 @asynccontextmanager
@@ -81,9 +81,8 @@ def create_app() -> FastAPI:
     app.include_router(health.router, prefix="/v1")
     app.include_router(auth.router, prefix="/api")
     app.include_router(jobs.router, prefix="/api")
-    app.include_router(notes.router, prefix="/api")
+    app.include_router(projects.router, prefix="/api")
     app.include_router(quiz.router, prefix="/api")
-    app.include_router(jd.router, prefix="/api")
 
     return app
 

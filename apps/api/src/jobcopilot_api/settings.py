@@ -119,6 +119,7 @@ class Settings(BaseSettings):
     rerank_skip_when_candidates_le_top_k: bool = Field(default=True)
 
     # embed worker 一轮并发多少个 batch(每 batch 上限 10,对齐百炼)。
+    project_index_concurrency: int = Field(default=1, ge=1)
     embed_worker_batch_concurrency: int = Field(default=4, ge=1)
 
     # ---------- P7 过载保护 ----------

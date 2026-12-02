@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from time import monotonic
 from typing import Any, Protocol
@@ -48,7 +48,7 @@ from jobcopilot_api.llm.errors import (
     LLMUpstreamError,
 )
 from jobcopilot_api.llm.pricing import cost_for
-from jobcopilot_api.llm.tiers import Tier, tier_to_model
+from jobcopilot_api.llm.tiers import ReasoningEffort, Tier, tier_to_model
 
 logger = structlog.get_logger(__name__)
 
@@ -165,6 +165,7 @@ class LLMRequest:
     related_entity: str | None = None
     related_id: int | None = None
     prompt_version_id: int | None = None
+    reasoning_effort: ReasoningEffort | None = None
 
 
 class LLMClient(Protocol):
@@ -187,6 +188,7 @@ class LLMClient(Protocol):
         timeout_s: float | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
         user_id: int | None = None,
         trace_id: str | None = None,
         related_entity: str | None = None,
@@ -392,6 +394,7 @@ class BaseLLMClient:
         timeout_s: float | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
         user_id: int | None = None,
         trace_id: str | None = None,
         related_entity: str | None = None,
@@ -401,6 +404,13 @@ class BaseLLMClient:
     ) -> LLMResult:
         del cache_system  # ADR-0004 D2: explicit cache markers live in messages.
         cfg = tier_to_model(tier)
+        if reasoning_effort is not None:
+            thinking_mode = reasoning_effort != "none"
+            cfg = replace(
+                cfg,
+                thinking_mode=thinking_mode,
+                reasoning_effort=reasoning_effort if thinking_mode else None,
+            )
         effective_timeout = timeout_s if timeout_s is not None else cfg.default_timeout_s
         effective_max_tokens = max_tokens if max_tokens is not None else cfg.default_max_tokens
         started = monotonic()
@@ -444,7 +454,14 @@ class BaseLLMClient:
             cached_resp = (
                 await self._cache_store.get(cache_key) if on_token is None else None
             )
-            if cached_resp is None and on_token is None:
+            if (
+                cached_resp is None
+                and on_token is None
+                and reasoning_effort is None
+                and feature != "project_coach"
+            ):
+                # 项目教练的回复包含版本相关的写入指令，只能复用完全相同的上下文。
+                # 思考档位也只由精确缓存键区分。
                 # P6:精确 key 未命中时再试语义近似命中(默认关闭)。
                 # 只在同一 user_id 的历史缓存里找,跨用户复用会泄露笔记内容。
                 cached_resp = await semantic_cache.lookup(
@@ -614,6 +631,7 @@ class BaseLLMClient:
                     "messages": first_messages,
                     "response_format": response_format,
                     "thinking_mode": cfg.thinking_mode,
+                    "reasoning_effort": cfg.reasoning_effort,
                 },
                 response={
                     "content": acc.content,
@@ -624,11 +642,12 @@ class BaseLLMClient:
                 },
             )
             # P6:给刚写入的行补 user_id + 请求向量,让它以后能被近似命中。
-            await semantic_cache.remember(
-                cache_key=cache_key,
-                user_id=user_id,
-                semantic_text=cache_key_user or "",
-            )
+            if reasoning_effort is None:
+                await semantic_cache.remember(
+                    cache_key=cache_key,
+                    user_id=user_id,
+                    semantic_text=cache_key_user or "",
+                )
 
         return result
 
