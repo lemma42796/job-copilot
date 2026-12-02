@@ -26,6 +26,12 @@ class ProjectInput(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 
 
+class ProjectItem(BaseModel):
+    id: int
+    name: str
+    sessions: list[SessionItem]
+
+
 class ProjectNoteName(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=255, pattern=r"(?i)^[^/\\\x00]+\.md$")]
 
@@ -54,15 +60,16 @@ async def owned_project(project_id: int, user_id: CurrentUserId, session: Sessio
 Project = Annotated[int, Depends(owned_project)]
 
 
-@router.get("")
+@router.get("", response_model=list[ProjectItem])
 async def list_projects(session: Session, user_id: CurrentUserId):
-    rows = await session.execute(text(
-        "SELECT id, name FROM coach_projects WHERE user_id=:owner ORDER BY id DESC"
-    ), {"owner": user_id})
-    return rows.mappings().all()
+    return await rows(session, f"""SELECT p.id,p.name,coalesce((
+        SELECT jsonb_agg(jsonb_build_object('id',s.id,'title',s.title) ORDER BY activity.id DESC)
+        FROM coach_sessions s {project_sessions.SESSION_ACTIVITY} WHERE s.project_id=p.id
+    ), '[]'::jsonb) AS sessions
+    FROM coach_projects p WHERE p.user_id=:owner ORDER BY p.id DESC""", owner=user_id)
 
 
-@router.post("", status_code=201)
+@router.post("", status_code=201, response_model=ProjectItem)
 async def create_project(payload: ProjectInput, session: Session, user_id: CurrentUserId):
     project_id = await session.scalar(text(
         "INSERT INTO coach_projects(user_id, name) VALUES (:owner, :name) RETURNING id"
@@ -73,7 +80,7 @@ async def create_project(payload: ProjectInput, session: Session, user_id: Curre
     """), {"project": project_id, "content": PROJECT_GUIDE_V1})
     await project_sessions.create_session(session, project_id, default=True)
     await session.commit()
-    return {"id": project_id, "name": payload.name}
+    return {"id": project_id, "name": payload.name, "sessions": []}
 
 
 @router.get("/{project_id}/documents")
@@ -183,12 +190,13 @@ async def add_message(payload: MessageInput, project: Project, session: Session)
 
 @router.get("/{project_id}/sessions", response_model=list[SessionItem])
 async def list_sessions(project: Project, session: Session):
-    return await rows(session, "SELECT id,title FROM coach_sessions WHERE project_id=:p ORDER BY id DESC", p=project)
+    return await rows(session, f"""SELECT s.id,s.title FROM coach_sessions s
+        {project_sessions.SESSION_ACTIVITY} WHERE s.project_id=:p ORDER BY activity.id DESC""", p=project)
 
 
 @router.post("/{project_id}/sessions", status_code=201, response_model=SessionItem)
-async def create_session(project: Project, session: Session):
-    saved = await project_sessions.create_session(session, project)
+async def create_session(project: Project, session: Session, payload: TurnInput | None = None):
+    saved = await project_sessions.start_session(session, project, payload)
     await session.commit()
     return saved
 

@@ -3,7 +3,6 @@ import { Inter } from 'next/font/google';
 import type { ReactNode } from 'react';
 
 import { Sidebar } from '@/components/shell/sidebar';
-import { TitleBar } from '@/components/shell/titlebar';
 
 import './globals.css';
 
@@ -24,10 +23,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       <body className="h-screen overflow-hidden">
         <div className="flex h-screen">
           <Sidebar />
-          <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface">
-            <TitleBar />
-            <main className="flex-1 overflow-y-auto">{children}</main>
-          </div>
+          <main className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto bg-surface">{children}</main>
         </div>
       </body>
     </html>

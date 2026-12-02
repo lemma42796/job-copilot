@@ -14,6 +14,9 @@ from jobcopilot_api.llm.tiers import ReasoningEffort
 TurnState = Literal["queued", "running", "pausing", "paused", "interrupted", "succeeded", "failed"]
 RESUME_COMMANDS = {"继续", "恢复", "继续思考", "恢复思考", "请继续", "请恢复"}
 RUN_FIELDS = "id, turn_id, state, error, payload->>'content' AS content"
+SESSION_ACTIVITY = """JOIN LATERAL (
+    SELECT id FROM coach_session_events WHERE session_id=s.id ORDER BY id DESC LIMIT 1
+) activity ON true"""
 
 
 class MessageInput(BaseModel):
@@ -78,6 +81,32 @@ async def create_session(db, project, *, default=False):
     return (await rows(db, """INSERT INTO coach_sessions(project_id,title,is_default)
         VALUES (:project,:title,:default) RETURNING id,title""", project=project,
         title="默认会话" if default else "新会话", default=default))[0]
+
+
+async def start_session(db: AsyncSession, project: int, payload: TurnInput | None):
+    # Serialize starts in this project so a retried first turn always gets the same session.
+    await db.execute(text("SELECT id FROM coach_projects WHERE id=:p FOR NO KEY UPDATE"), {"p": project})
+    if payload is not None:
+        existing = await rows(db, """SELECT s.id,s.title FROM coach_sessions s
+            JOIN coach_turn_runs r ON r.session_id=s.id
+            WHERE s.project_id=:p AND r.turn_id=:turn""", p=project, turn=payload.turn_id)
+        if existing:
+            return existing[0]
+
+    drafts = await rows(db, """SELECT s.id,s.title FROM coach_sessions s
+        WHERE s.project_id=:p AND NOT s.is_default
+            AND NOT EXISTS (SELECT 1 FROM coach_session_events WHERE session_id=s.id)
+        ORDER BY s.id DESC LIMIT 1 FOR NO KEY UPDATE""", p=project)
+    draft = drafts[0] if drafts else None
+    # An existing client may have started a turn while we were waiting for the draft lock.
+    if draft is None or await db.scalar(text("""SELECT EXISTS (
+        SELECT 1 FROM coach_session_events WHERE session_id=:id
+    )"""), {"id": draft["id"]}):
+        draft = await create_session(db, project)
+    if payload is None:
+        return draft
+    await queue_turn(db, project, draft["id"], payload)
+    return (await rows(db, "SELECT id,title FROM coach_sessions WHERE id=:id", id=draft["id"]))[0]
 
 
 async def get_default(db, project):

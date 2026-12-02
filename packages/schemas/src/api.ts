@@ -732,6 +732,15 @@ export interface components {
             /** Name */
             readonly name: string;
         };
+        /** ProjectItem */
+        readonly ProjectItem: {
+            /** Id */
+            readonly id: number;
+            /** Name */
+            readonly name: string;
+            /** Sessions */
+            readonly sessions: readonly components["schemas"]["SessionItem"][];
+        };
         /** ProjectNoteName */
         readonly ProjectNoteName: {
             /** Name */
@@ -1332,7 +1341,7 @@ export interface operations {
                     readonly [name: string]: unknown;
                 };
                 content: {
-                    readonly "application/json": unknown;
+                    readonly "application/json": readonly components["schemas"]["ProjectItem"][];
                 };
             };
             /** @description Validation Error */
@@ -1368,7 +1377,7 @@ export interface operations {
                     readonly [name: string]: unknown;
                 };
                 content: {
-                    readonly "application/json": unknown;
+                    readonly "application/json": components["schemas"]["ProjectItem"];
                 };
             };
             /** @description Validation Error */
@@ -1792,7 +1801,11 @@ export interface operations {
             };
             readonly cookie?: never;
         };
-        readonly requestBody?: never;
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["TurnInput"] | null;
+            };
+        };
         readonly responses: {
             /** @description Successful Response */
             readonly 201: {

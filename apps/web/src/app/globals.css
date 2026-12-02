@@ -55,10 +55,34 @@
   -webkit-backdrop-filter: saturate(180%) blur(20px);
 }
 
-@utility vibrancy-titlebar {
-  background: rgba(255, 255, 255, 0.72);
-  backdrop-filter: saturate(180%) blur(20px);
-  -webkit-backdrop-filter: saturate(180%) blur(20px);
+@utility chat-glass {
+  --chat-glass-tint: color-mix(in srgb, var(--color-accent) 5%, var(--color-background));
+  background-color: var(--color-background);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--color-surface) 80%, transparent),
+    var(--shadow-apple-sm);
+
+  @supports ((backdrop-filter: blur(20px)) or (-webkit-backdrop-filter: blur(20px))) {
+    background-color: transparent;
+    background-image: linear-gradient(
+      145deg,
+      color-mix(in srgb, var(--color-surface) 88%, transparent),
+      color-mix(in srgb, var(--chat-glass-tint) 72%, transparent)
+    );
+    -webkit-backdrop-filter: blur(20px) saturate(150%);
+    backdrop-filter: blur(20px) saturate(150%);
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    background-color: var(--color-background);
+    background-image: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+@utility project-drawer {
+  @apply absolute inset-x-4 inset-y-3 z-10 ml-auto max-w-md overflow-y-auto rounded-apple-lg border border-border bg-surface p-4 shadow-apple sm:inset-x-5;
 }
 
 @layer base {
