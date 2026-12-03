@@ -27,6 +27,7 @@ if settings.langfuse_public_key:
 from jobcopilot_api.errors import install_exception_handlers  # noqa: E402
 from jobcopilot_api.infra.db import get_sessionmaker  # noqa: E402
 from jobcopilot_api.infra.logging import setup_logging  # noqa: E402
+from jobcopilot_api.infra.project_turn_notifications import close_turn_notifications  # noqa: E402
 from jobcopilot_api.infra.prompts import load_prompt_versions  # noqa: E402
 from jobcopilot_api.infra.queue import close_queue  # noqa: E402
 from jobcopilot_api.infra.request_id import RequestIDMiddleware  # noqa: E402
@@ -46,6 +47,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await close_turn_notifications()
         await close_queue()
 
 

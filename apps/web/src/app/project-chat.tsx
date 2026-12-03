@@ -3,7 +3,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowUp, Mic, Paperclip, Square, X } from 'lucide-react';
 import { Select } from '@/components/ui/select';
-import { jsonFetch } from '@/lib/api';
+import { API_BASE_URL, authHeaders, jsonFetch } from '@/lib/api';
+import { streamSse, type SseFrame } from '@/lib/sse';
 import type { components } from '@jobcopilot/schemas';
 
 type SessionView = components['schemas']['SessionView'];
@@ -11,6 +12,8 @@ type Run = components['schemas']['RunStatus'];
 type SessionEvent = components['schemas']['SessionEvent'];
 export type SessionItem = components['schemas']['SessionItem'];
 type Mode = 'auto' | 'chat' | 'plan' | 'resume';
+type TurnFrame = SseFrame<'turn', Pick<Run, 'state' | 'error'> & { summary?: string; reply?: string }>;
+type TurnPreview = { id: number; summary?: string; reply?: string };
 type Attachment = { uri: string; bytes: number; name: string };
 const NO_ATTACHMENTS: Attachment[] = [];
 const imageTypes = ['image/png', 'image/jpeg', 'image/webp'];
@@ -73,6 +76,13 @@ function MessageImages({ path, runId, count }: { path?: string; runId?: number |
   const imagesPath = `${path}/turns/${runId}/images`;
   return <div className="flex flex-wrap gap-2">{Array.from({ length: count }, (_, index) =>
     <StoredImage key={`${imagesPath}/${index}`} path={imagesPath} index={index} />)}</div>;
+}
+
+function ReasoningSummary({ text, live = false }: { text: string; live?: boolean }) {
+  return <details open={live} className="mb-2 rounded-lg border border-border px-3 py-2 text-sm text-muted">
+    <summary className="cursor-pointer font-medium">推理摘要</summary>
+    <div className="mt-1 whitespace-pre-wrap break-words">{text}</div>
+  </details>;
 }
 
 type SpeechResult = { results: ArrayLike<ArrayLike<{ transcript: string }>> };
@@ -153,6 +163,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   onTurnOpen: (open: boolean) => void;
 }) {
   const [view, setView] = useState<SessionView>();
+  const [preview, setPreview] = useState<TurnPreview>();
   const [message, setMessage] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>(NO_ATTACHMENTS);
   const [readingImages, setReadingImages] = useState(false);
@@ -170,6 +181,8 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   const runId = current?.id;
   const state = current?.state;
   const isActive = state === 'queued' || state === 'running';
+  const streamRunId = isActive || state === 'pausing' ? runId : undefined;
+  const live = streamRunId !== undefined && preview?.id === streamRunId ? preview : undefined;
   const canResume = state === 'paused' || state === 'pausing' || state === 'interrupted';
   const open = isActive || canResume;
   const latestInterview = view?.messages.filter(item => item.interview_id).at(-1);
@@ -187,7 +200,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   }, [open, action, onTurnOpen]);
   useEffect(() => {
     if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [view?.messages, pending?.id]);
+  }, [view?.messages, pending?.id, live?.summary, live?.reply]);
   useEffect(() => {
     if (!path || action) return;
     let stopped = false;
@@ -219,12 +232,33 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
       } catch {
         if (!stopped && revision === actionRevision.current) setConnectionError(true);
       } finally {
-        if (!stopped) timer = setTimeout(poll, open ? 1000 : 3000);
+        if (!stopped) timer = setTimeout(streamRunId === undefined ? poll : watch, open ? 1000 : 3000);
       }
     }
-    void poll();
+    async function watch() {
+      try {
+        const url = `${API_BASE_URL}${path}/turns/${streamRunId}/stream`;
+        for await (const { data } of streamSse<TurnFrame>(url, { headers: authHeaders(), signal: abort.signal })) {
+          if (stopped || revision !== actionRevision.current) return;
+          if (data.state === 'succeeded') break;
+          if (streamRunId !== undefined) setPreview({ id: streamRunId, summary: data.summary, reply: data.reply });
+          setView(previous => {
+            const run = previous?.run;
+            if (!previous || !run || run.id !== streamRunId || (run.state === data.state && run.error === data.error)) {
+              return previous;
+            }
+            return { ...previous, run: { ...run, state: data.state, error: data.error } };
+          });
+          setConnectionError(false);
+        }
+      } catch {
+        if (!stopped && revision === actionRevision.current) setConnectionError(true);
+      }
+      if (!stopped && revision === actionRevision.current) void poll();
+    }
+    void (streamRunId === undefined ? poll() : watch());
     return () => { stopped = true; abort.abort(); clearTimeout(timer); };
-  }, [path, ready, runId, state, open, action, onTurnFinished]);
+  }, [path, ready, runId, state, open, action, onTurnFinished, streamRunId]);
 
   async function updateRun(label: string, fetchRun: () => Promise<Run>, after?: () => void) {
     if (!path || actionRef.current) return;
@@ -235,6 +269,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
     try {
       const saved = await fetchRun();
       after?.();
+      if (saved.state === 'queued') setPreview(undefined);
       if (saved.state === 'succeeded') {
         setView(await jsonFetch<SessionView>(path));
         onTurnFinished();
@@ -334,13 +369,19 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
           className={'whitespace-pre-wrap break-words leading-7 ' + (item.role === 'user'
             ? 'max-w-[85%] self-end rounded-apple-lg bg-input px-5 py-2.5' : 'w-full')}>
           <MessageImages path={path} runId={item.image_run_id} count={item.image_count ?? 0} />
+          {item.reasoning_summary && <ReasoningSummary text={item.reasoning_summary} />}
           {item.content && <div>{item.content}</div>}
         </div>)}
         {pending && <div className="max-w-[85%] self-end whitespace-pre-wrap break-words rounded-apple-lg bg-input px-5 py-2.5">
           <MessageImages path={path} runId={pending.id} count={pending.image_count ?? 0} />
           {pending.content && <div>{pending.content}</div>}
         </div>}
-        {visibleStatus && <p role="status" className="text-sm text-muted">{visibleStatus}</p>}
+        {live && (live.summary || live.reply) && <div aria-label="教练正在回复" className="w-full leading-7">
+          {live.summary && <ReasoningSummary text={live.summary} live />}
+          {live.reply && <div className="whitespace-pre-wrap break-words">{live.reply}</div>}
+        </div>}
+        {visibleStatus && (!live?.reply || action || state !== 'running') &&
+          <p role="status" className="text-sm text-muted">{visibleStatus}</p>}
       </div>
     </div>
     <div className="mx-auto w-full max-w-3xl shrink-0 px-4 pb-5">

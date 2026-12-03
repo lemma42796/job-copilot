@@ -60,7 +60,9 @@ that support streaming will invoke this for every token chunk; the final
 `ProviderResponse` returned from `Provider.complete` still contains the full
 content + usage so existing aggregation (cost / logger) is unaffected.
 
-Used by `resume_drafter` for live preview SSE; other agents pass `None`."""
+Structured previews reset their buffers between generation attempts."""
+
+OnStreamReset = Callable[[], Awaitable[None]]
 
 ChatMessage = dict[str, Any]
 
@@ -171,9 +173,7 @@ class LLMRequest:
 class LLMClient(Protocol):
     """Agent-facing surface. Implementations: `BaseLLMClient`.
 
-    `on_token` 仅 drafter 链路使用(简历正文,plain text,无 schema);设
-    schema + on_token 同时存在的语义未定义(若校验失败二次重试时 token 流
-    会再来一遍),agent 层应避免这种组合。"""
+    结构化预览使用 `on_stream_reset` 区分重试，最终结果仍通过 schema 校验。"""
 
     async def complete(
         self,
@@ -196,6 +196,7 @@ class LLMClient(Protocol):
         related_id: int | None = None,
         prompt_version_id: int | None = None,
         on_token: OnTokenCallback | None = None,
+        on_stream_reset: OnStreamReset | None = None,
     ) -> LLMResult: ...
 
 
@@ -403,6 +404,7 @@ class BaseLLMClient:
         related_id: int | None = None,
         prompt_version_id: int | None = None,
         on_token: OnTokenCallback | None = None,
+        on_stream_reset: OnStreamReset | None = None,
     ) -> LLMResult:
         del cache_system  # ADR-0004 D2: explicit cache markers live in messages.
         cfg = tier_to_model(tier)
@@ -430,7 +432,10 @@ class BaseLLMClient:
             if messages is None and response_schema is not None
             else user
         )
-        can_cache = cache_response and on_token is None
+        # 结构化预览可用完整的缓存结果更新页面。纯文本流仍跳过缓存。
+        can_cache = cache_response and (
+            on_token is None or (response_schema is not None and on_stream_reset is not None)
+        )
         cache_key_user = cache_key = ""
         if can_cache:
             cache_key_user = _messages_cache_key_text(first_messages) if first_messages is not None else first_user
@@ -450,8 +455,6 @@ class BaseLLMClient:
         error_code: str | None = None
         cached = False
         try:
-            # Streaming (on_token != None) skips cache: 半截缓存复杂度不值,
-            # 且 drafter 必须真流出来给前端预览;ADR-0004 复用此契约。
             cached_resp = await self._cache_store.get(cache_key) if can_cache else None
             if (
                 cached_resp is None
@@ -501,6 +504,7 @@ class BaseLLMClient:
                         feature=feature,
                     ),
                     on_token=on_token,
+                    on_stream_reset=on_stream_reset,
                 )
                 self._absorb(acc, resp)
 
@@ -532,6 +536,7 @@ class BaseLLMClient:
                                 feature=feature,
                             ),
                             on_token=on_token,
+                            on_stream_reset=on_stream_reset,
                         )
                         self._absorb(acc, retry_resp)
                         try:
@@ -616,8 +621,7 @@ class BaseLLMClient:
             error_code=None,
         )
 
-        # Cache miss + 成功 → 写入。streaming 不写(on_token 路径下 cached 永
-        # 远是 False,但语义上 streaming 不该污染 cache)。
+        # 只缓存完成并通过校验的结果。
         if not cached and can_cache:
             await self._cache_store.put(
                 cache_key=cache_key,
@@ -665,20 +669,22 @@ class BaseLLMClient:
         request: ProviderRequest,
         *,
         on_token: OnTokenCallback | None = None,
+        on_stream_reset: OnStreamReset | None = None,
     ) -> ProviderResponse:
         """Apply process-wide backpressure before touching the provider."""
         # P7:熔断先于闸门 —— 熔断期内连信号量都不该占。
         breaker.check()
         if self._concurrency_gate_factory is None:
-            return await self._call_with_retry(request, on_token=on_token)
+            return await self._call_with_retry(request, on_token=on_token, on_stream_reset=on_stream_reset)
         async with self._concurrency_gate_factory():
-            return await self._call_with_retry(request, on_token=on_token)
+            return await self._call_with_retry(request, on_token=on_token, on_stream_reset=on_stream_reset)
 
     async def _call_with_retry(
         self,
         request: ProviderRequest,
         *,
         on_token: OnTokenCallback | None = None,
+        on_stream_reset: OnStreamReset | None = None,
     ) -> ProviderResponse:
         async for attempt in AsyncRetrying(
             retry=retry_if_exception_type((LLMTimeoutError, LLMUpstreamError)),
@@ -687,6 +693,8 @@ class BaseLLMClient:
             reraise=True,
         ):
             with attempt:
+                if on_stream_reset is not None:
+                    await on_stream_reset()
                 try:
                     resp = await self._provider.complete(request, on_token=on_token)
                 except LLMUpstreamError as exc:

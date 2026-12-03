@@ -217,21 +217,22 @@ class DashscopeProvider(Provider):
         cache_creation_input_tokens = 0
         try:
             stream = await self._client.chat.completions.create(**stream_kwargs)
-            async for chunk in stream:
-                if chunk.usage is not None:
-                    tokens_in = int(chunk.usage.prompt_tokens)
-                    tokens_out = int(chunk.usage.completion_tokens)
-                    cached_tokens = _read_cached_tokens(chunk.usage)
-                    cache_creation_input_tokens = _read_cache_creation_input_tokens(
-                        chunk.usage
-                    )
-                if not chunk.choices:
-                    continue
-                delta = chunk.choices[0].delta
-                piece = getattr(delta, "content", None)
-                if piece:
-                    content_parts.append(piece)
-                    await on_token(piece)
+            try:
+                async for chunk in stream:
+                    if chunk.usage is not None:
+                        tokens_in = int(chunk.usage.prompt_tokens)
+                        tokens_out = int(chunk.usage.completion_tokens)
+                        cached_tokens = _read_cached_tokens(chunk.usage)
+                        cache_creation_input_tokens = _read_cache_creation_input_tokens(chunk.usage)
+                    if not chunk.choices:
+                        continue
+                    delta = chunk.choices[0].delta
+                    piece = getattr(delta, "content", None)
+                    if piece:
+                        content_parts.append(piece)
+                        await on_token(piece)
+            finally:
+                await stream.close()
         except (APITimeoutError, APIConnectionError) as e:
             raise LLMTimeoutError(str(e)) from e
         except RateLimitError as e:

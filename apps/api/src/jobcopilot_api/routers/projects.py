@@ -8,10 +8,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
 
 from jobcopilot_api.infra.auth import CurrentUserId
-from jobcopilot_api.infra.db import get_session
+from jobcopilot_api.infra.db import get_session, get_sessionmaker
 from jobcopilot_api.project_memory import PLAN_TEMPLATES, PROGRESS_NAME, PROJECT_GUIDE_V2
 from jobcopilot_api.services import project_sessions, project_vectors
 from jobcopilot_api.services.project_jobs import MAX_TARGETS, JobDescription, attach_jobs
@@ -221,6 +222,21 @@ async def submit_turn(payload: TurnInput, project: Project, session_id: int, ses
     run = await project_sessions.queue_turn(session, project, session_id, payload)
     await session.commit()
     return run
+
+
+@router.get("/{project_id}/sessions/{session_id}/turns/{run_id}/stream", summary="订阅项目对话输出",
+            response_class=EventSourceResponse,
+            responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}})
+async def stream_turn(project_id: int, session_id: int, run_id: int, user_id: CurrentUserId) -> EventSourceResponse:
+    sessionmaker = get_sessionmaker()
+    async with sessionmaker() as db:
+        found = await db.scalar(text("""SELECT r.id FROM coach_turn_runs r
+            JOIN coach_sessions s ON s.id=r.session_id JOIN coach_projects p ON p.id=s.project_id
+            WHERE r.id=:run AND s.id=:session AND p.id=:project AND p.user_id=:owner"""),
+            dict(run=run_id, session=session_id, project=project_id, owner=user_id))
+    if found is None:
+        raise HTTPException(404, "找不到对话")
+    return EventSourceResponse(project_sessions.observe_turn(sessionmaker, run_id))
 
 
 @router.get("/{project_id}/sessions/{session_id}/turns/{run_id}/images/{image_index}")

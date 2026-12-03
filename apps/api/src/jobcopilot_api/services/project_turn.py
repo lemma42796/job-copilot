@@ -1,15 +1,28 @@
 """将模型响应、工具结果和回合状态保存到同一份会话日志。"""
+import json
 from dataclasses import dataclass, field
+from time import monotonic
+from typing import Any
 from uuid import UUID
 
 from fastapi import HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from pydantic_core import from_json
 from sqlalchemy import text
 
 from jobcopilot_api.infra.llm import get_llm_client
 from jobcopilot_api.infra.prompts import LoadedPrompt
 from jobcopilot_api.services.billing_service import assert_can_spend
 from jobcopilot_api.services.project_sessions import add_event, rows
+
+PREVIEW_INTERVAL = 0.15
+PREVIEW_PARSE_INTERVAL = 0.04
+
+
+class VisibleOutput(BaseModel):
+    reasoning_summary: str = Field(default="", description=(
+        "先输出此字段。用一两句话概述用户可见的依据和处理思路。模拟面试出题时只说明考察方向。"
+    ))
 
 
 class RunStopped(Exception):
@@ -26,6 +39,7 @@ class TurnRun:
     lease: UUID
     summary_prompt: LoadedPrompt
     steps: dict = field(default_factory=dict)
+    preview: tuple[str, str] = field(default=("", ""), init=False)
 
     async def _lock_state(self, db):
         state = await db.scalar(text("""SELECT state FROM coach_turn_runs
@@ -50,7 +64,8 @@ class TurnRun:
 
     async def end(self, db, state, error=None):
         await db.execute(text("""UPDATE coach_turn_runs
-            SET state=:state, error=:error, lease_key=NULL, lease_until=NULL
+            SET state=:state, error=:error, lease_key=NULL, lease_until=NULL,
+                preview=CASE WHEN :state='succeeded' THEN preview-'reply' ELSE preview END
             WHERE id=:id AND lease_key=:lease"""), {**self.lease_params, "state": state, "error": error})
         await add_event(db, self.session_id, state, {"error": error} if error else {}, run_id=self.id)
 
@@ -67,12 +82,69 @@ class TurnRun:
         self.steps[key] = result
         return result
 
+    async def set_preview(self, db, summary: str, reply: str):
+        summary, reply = summary.replace("\0", "")[:1200], reply.replace("\0", "")
+        if self.preview == (summary, reply):
+            return
+        saved = await db.scalar(text("""UPDATE coach_turn_runs SET preview=CAST(:data AS jsonb)
+            WHERE id=:id AND lease_key=:lease AND lease_until>now() AND state='running' RETURNING id"""),
+            {**self.lease_params, "data": json.dumps({"summary": summary, "reply": reply}, ensure_ascii=False)})
+        await db.commit()
+        if saved is not None:
+            self.preview = (summary, reply)
+
+    async def clear_reply_preview(self, db):
+        await self.set_preview(db, self.preview[0], "")
+
     async def model(self, db, key, schema: type[BaseModel], *, tier, system="", user="",
                     temperature=0.0, reasoning_effort=None, prompt_version_id=None, max_tokens=None,
-                    messages=None):
+                    messages=None, preview_field: str | None = None):
+        pieces: list[str] = []
+        attempt = 0
+        published = ("", "")
+        last_update = 0.0
+        next_parse = 0.0
+
+        async def reset_preview():
+            nonlocal attempt, published, last_update, next_parse
+            if attempt:
+                await self.set_preview(db, "", "")
+            attempt += 1
+            pieces.clear()
+            published = ("", "")
+            last_update = 0.0
+            next_parse = 0.0
+
+        def visible(data: dict) -> tuple[str, str]:
+            summary = data.get("reasoning_summary")
+            reply = data.get(preview_field) if preview_field is not None else None
+            return (summary if isinstance(summary, str) else "", reply if isinstance(reply, str) else "")
+
+        async def stream_preview(piece: str):
+            nonlocal published, last_update, next_parse
+            pieces.append(piece)
+            now = monotonic()
+            if now < next_parse:
+                return
+            next_parse = now + PREVIEW_PARSE_INTERVAL
+            try:
+                data = from_json("".join(pieces), allow_partial="trailing-strings")
+            except ValueError:
+                return
+            if not isinstance(data, dict):
+                return
+            snapshot = visible(data)
+            first_text = any(current.strip() and not previous.strip()
+                             for current, previous in zip(snapshot, published, strict=True))
+            if snapshot != published and (first_text or now - last_update >= PREVIEW_INTERVAL):
+                await self.set_preview(db, *snapshot)
+                published, last_update = snapshot, now
+
         async def perform():
             await assert_can_spend(self.owner)
-            options = {"messages": messages, "cache_response": False} if messages is not None else {}
+            options: dict[str, Any] = {"messages": messages, "cache_response": False} if messages is not None else {}
+            if preview_field is not None:
+                options.update(on_token=stream_preview, on_stream_reset=reset_preview)
             result = await get_llm_client().complete(
                 feature="project_coach", tier=tier, user_id=self.owner, related_id=self.project_id,
                 related_entity="coach_project", trace_id=self.token.hex, system=system, user=user,
@@ -86,7 +158,10 @@ class TurnRun:
 
         result = await self.step(db, key, "model_result", perform, details={
             "prompt_version_id": prompt_version_id, "schema": schema.__name__})
-        return schema.model_validate(result["output"])
+        output = schema.model_validate(result["output"])
+        if preview_field is not None:
+            await self.set_preview(db, *visible(output.model_dump()))
+        return output
 
     async def load_steps(self, db):
         saved = await rows(db, """SELECT step_key,data->'result' AS result FROM coach_session_events

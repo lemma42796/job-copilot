@@ -8,7 +8,7 @@ from jobcopilot_api.llm.tiers import Tier
 from jobcopilot_api.project_memory import PROGRESS_NAME, PROGRESS_TEMPLATE
 from jobcopilot_api.services.project_context import fit_prompt, session_history
 from jobcopilot_api.services.project_sessions import rows, saved_turn
-from jobcopilot_api.services.project_turn import TurnRun
+from jobcopilot_api.services.project_turn import TurnRun, VisibleOutput
 
 
 class Intent(BaseModel):
@@ -37,7 +37,7 @@ async def resolve_mode(db, run: TurnRun, payload, prompt):
     return payload.model_copy(update={"mode": intent.action})
 
 
-class Question(BaseModel):
+class Question(VisibleOutput):
     question: str = Field(min_length=1)
 
 
@@ -48,9 +48,9 @@ class Criterion(BaseModel):
     reason: str = Field(min_length=1)
 
 
-class Report(BaseModel):
-    criteria: list[Criterion] = Field(min_length=1)
+class Report(VisibleOutput):
     review: str = Field(min_length=1)
+    criteria: list[Criterion] = Field(min_length=1)
 
 
 async def conduct(db, run: TurnRun, payload, prompt):
@@ -92,7 +92,8 @@ async def conduct(db, run: TurnRun, payload, prompt):
         response = await run.model(db, "interview", schema, tier=Tier.STANDARD,
             system=prompt.system, temperature=0.2,
             reasoning_effort=payload.reasoning_effort,
-            user=await fit_prompt(db, run, prompt, context), prompt_version_id=prompt.id)
+            user=await fit_prompt(db, run, prompt, context), prompt_version_id=prompt.id,
+            preview_field="review" if action == "finish" else "question")
         if isinstance(response, Report):
             lines = []
             for item in response.criteria:
