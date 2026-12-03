@@ -1,0 +1,40 @@
+# 与仓库 Compose 合用，仅启动 postgres、rabbitmq、api 和 worker。
+x-project-chat-env: &project-chat-env
+  JOBCOPILOT_ENV: test
+  JOBCOPILOT_LLM_PROVIDER: stub
+  JOBCOPILOT_STUB_PROJECT_CHAT_LOADTEST: "true"
+  JOBCOPILOT_LLM_CACHE_ENABLED: "false"
+  JOBCOPILOT_DASHSCOPE_API_KEY: ""
+  JOBCOPILOT_DASHSCOPE_API_HOST: ""
+  JOBCOPILOT_LANGFUSE_PUBLIC_KEY: ""
+  JOBCOPILOT_LANGFUSE_SECRET_KEY: ""
+  JOBCOPILOT_STUB_LATENCY_S: ${PROJECT_CHAT_STUB_LATENCY_S:-2}
+  JOBCOPILOT_STUB_MAX_CONCURRENCY: ${PROJECT_CHAT_STUB_CONCURRENCY:-100}
+  JOBCOPILOT_LLM_MAX_CONCURRENCY: ${PROJECT_CHAT_MODEL_CONCURRENCY:-100}
+  JOBCOPILOT_AUTH_SECRET: ${PROJECT_CHAT_LOCAL_AUTH_SECRET:-}
+  JOBCOPILOT_RABBITMQ_URL: amqp://jobcopilot:jobcopilot@rabbitmq:5672/
+
+services:
+  postgres:
+    container_name: !reset null
+    ports: !reset []
+  rabbitmq:
+    container_name: !reset null
+    ports: !reset []
+    environment:
+      RABBITMQ_DEFAULT_USER: jobcopilot
+      RABBITMQ_DEFAULT_PASS: jobcopilot
+  api:
+    container_name: !reset null
+    ports: !override
+      - "127.0.0.1:18000:8000"
+    environment:
+      <<: *project-chat-env
+      JOBCOPILOT_BILLING_SIGNUP_GRANT_CNY: "10000"
+      JOBCOPILOT_CORS_ALLOW_ORIGINS: '["http://localhost:13000","http://127.0.0.1:13000"]'
+  worker:
+    deploy:
+      replicas: ${PROJECT_CHAT_WORKERS:-4}
+    environment:
+      <<: *project-chat-env
+      JOBCOPILOT_JOB_WORKER_CONCURRENCY: ${PROJECT_CHAT_PREFETCH:-100}

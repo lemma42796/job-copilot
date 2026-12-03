@@ -64,7 +64,7 @@ async def handle(run_id, prompts, text_pool: ProjectTextPool) -> None:
     lease = uuid4()
     async with get_sessionmaker()() as db, db.begin():
         claimed = await rows(db, f"""UPDATE coach_turn_runs r
-            SET state='running',lease_key=:lease,lease_until=now()+{LEASE_TIME}
+            SET state='running',preview=NULL,lease_key=:lease,lease_until=now()+{LEASE_TIME}
             FROM coach_sessions s JOIN coach_projects p ON p.id=s.project_id
             WHERE r.id=:id AND r.session_id=s.id AND r.state='queued'
             RETURNING r.session_id,r.turn_id,r.payload,s.project_id,p.user_id""", id=run_id, lease=lease)

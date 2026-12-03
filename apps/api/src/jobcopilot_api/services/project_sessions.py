@@ -1,4 +1,5 @@
 """项目会话、用户控制和会话日志的持久化。"""
+import asyncio
 import json
 from base64 import b64decode
 from datetime import datetime
@@ -10,7 +11,9 @@ from pydantic import BaseModel, Field, StringConstraints, model_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from jobcopilot_api.infra.project_turn_notifications import ensure_turn_listener, subscribe
 from jobcopilot_api.llm.tiers import ReasoningEffort
+from jobcopilot_api.settings import settings
 
 TurnState = Literal["queued", "running", "pausing", "paused", "interrupted", "succeeded", "failed"]
 RESUME_COMMANDS = {"继续", "恢复", "继续思考", "恢复思考", "请继续", "请恢复"}
@@ -78,6 +81,7 @@ class SessionMessage(BaseModel):
     interview_action: Literal["start", "answer", "finish"] | None
     image_run_id: int | None = None
     image_count: int = 0
+    reasoning_summary: str | None = None
 
 
 class RunStatus(BaseModel):
@@ -185,13 +189,43 @@ async def session_view(db, session_id):
     row = (await rows(db, """SELECT
         (SELECT coalesce(jsonb_agg(to_jsonb(m) ORDER BY m.id), '[]'::jsonb)
             FROM (SELECT cm.id,cm.role,cm.content,cm.interview_id,cm.interview_action,
-                         r.id AS image_run_id, coalesce(jsonb_array_length(r.payload->'images'),0) AS image_count
+                         CASE WHEN cm.role='user' THEN r.id END AS image_run_id,
+                         CASE WHEN cm.role='user' THEN coalesce(jsonb_array_length(r.payload->'images'),0)
+                              ELSE 0 END AS image_count,
+                         CASE WHEN cm.role='assistant' AND r.state='succeeded'
+                              THEN nullif(r.preview->>'summary','') END AS reasoning_summary
                   FROM coach_messages cm LEFT JOIN coach_turn_runs r
-                    ON r.turn_id=cm.turn_id AND r.session_id=cm.session_id AND cm.role='user'
+                    ON r.turn_id=cm.turn_id AND r.session_id=cm.session_id
                   WHERE cm.session_id=:id) m) AS messages,
         (SELECT to_jsonb(r) FROM (SELECT """ + RUN_FIELDS + """ FROM coach_turn_runs
             WHERE session_id=:id ORDER BY id DESC LIMIT 1) r) AS run""", id=session_id))[0]
     return row
+
+
+async def observe_turn(sessionmaker, run_id: int):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + settings.job_sse_idle_timeout_s
+    previous = None
+    with subscribe(run_id) as changed:
+        while True:
+            await ensure_turn_listener()
+            changed.clear()
+            async with sessionmaker() as db:
+                found = await rows(db, "SELECT state,error,preview FROM coach_turn_runs WHERE id=:id", id=run_id)
+            if not found:
+                return
+            snapshot = found[0]
+            if snapshot != previous:
+                data = {"state": snapshot["state"], "error": snapshot["error"], **(snapshot["preview"] or {})}
+                yield {"event": "turn", "data": json.dumps(data, ensure_ascii=False)}
+                previous = snapshot
+            if snapshot["state"] not in ("queued", "running", "pausing") or loop.time() >= deadline:
+                return
+            # 定时读一次，通知连接断开时仍能继续收到输出和终态。
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=2)
+            except TimeoutError:
+                pass
 
 
 async def queue_turn(db: AsyncSession, project: int, session_id: int, payload: TurnInput):
@@ -246,6 +280,7 @@ async def control_locked(db, session_id, current, action):
     if new_state is None:
         return current
     updated = await rows(db, f"""UPDATE coach_turn_runs SET state=:state,error=NULL,
+        preview=CASE WHEN :state='queued' THEN NULL ELSE preview END,
         published=CASE WHEN :state='queued' THEN false ELSE published END
         WHERE id=:run RETURNING {RUN_FIELDS}""", state=new_state, run=current["id"])
     await add_event(db, session_id, new_state, {"action": action}, run_id=current["id"])

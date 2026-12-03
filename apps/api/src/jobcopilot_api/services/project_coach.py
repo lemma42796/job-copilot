@@ -18,7 +18,7 @@ from jobcopilot_api.services.project_context import fit_prompt, session_history
 from jobcopilot_api.services.project_jobs import JobDescription, attach_jobs
 from jobcopilot_api.services.project_search import ListFiles, ReadSection, SearchNotes, SemanticSearch, excerpt
 from jobcopilot_api.services.project_sessions import rows, saved_turn
-from jobcopilot_api.services.project_turn import TurnRun
+from jobcopilot_api.services.project_turn import TurnRun, VisibleOutput
 
 
 CoachMode = Literal["chat", "plan", "resume"]
@@ -31,7 +31,7 @@ class Edit(BaseModel):
     after: str
 
 
-class Decision(BaseModel):
+class Decision(VisibleOutput):
     read_section: list[ReadSection] = Field(default_factory=list, max_length=12)
     list_files: ListFiles | None = None
     search_notes: SearchNotes | None = None
@@ -183,7 +183,7 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
             ]
         decision = await run.model(db, f"{step_name}:{step}", Decision, tier=Tier.STANDARD,
             system=prompt.system, temperature=0.2, reasoning_effort=reasoning_effort,
-            user=user, messages=messages, prompt_version_id=prompt.id)
+            user=user, messages=messages, prompt_version_id=prompt.id, preview_field="reply")
         step += 1
         if image_parts and not message:
             decision.save_jobs = []
@@ -219,11 +219,13 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
                     raise HTTPException(502, str(exc)) from exc
                 invalid_edits.add(invalid)
                 context["tools"].append({"edit_error": str(exc)})
+                await run.clear_reply_preview(db)
                 continue
             break
         if not requests:
             raise HTTPException(502, "教练没有回复，也没有请求新的工具操作")
 
+        await run.clear_reply_preview(db)
         observations = []
         for name, req, perform in requests:
             key = tool_key(name, req)
