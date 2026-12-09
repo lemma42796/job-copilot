@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, StringConstraints, model_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from jobcopilot_api.infra.project_live_preview import listen
 from jobcopilot_api.infra.project_turn_notifications import ensure_turn_listener, subscribe
 from jobcopilot_api.llm.tiers import ReasoningEffort
 from jobcopilot_api.settings import settings
@@ -202,30 +203,56 @@ async def session_view(db, session_id):
     return row
 
 
-async def observe_turn(sessionmaker, run_id: int):
+async def observe_turn(sessionmaker, run_id: int, *, delta=False):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + settings.job_sse_idle_timeout_s
     previous = None
     with subscribe(run_id) as changed:
-        while True:
-            await ensure_turn_listener()
-            changed.clear()
-            async with sessionmaker() as db:
-                found = await rows(db, "SELECT state,error,preview FROM coach_turn_runs WHERE id=:id", id=run_id)
-            if not found:
-                return
-            snapshot = found[0]
-            if snapshot != previous:
-                data = {"state": snapshot["state"], "error": snapshot["error"], **(snapshot["preview"] or {})}
-                yield {"event": "turn", "data": json.dumps(data, ensure_ascii=False)}
-                previous = snapshot
-            if snapshot["state"] not in ("queued", "running", "pausing") or loop.time() >= deadline:
-                return
-            # 定时读一次，通知连接断开时仍能继续收到输出和终态。
-            try:
-                await asyncio.wait_for(changed.wait(), timeout=2)
-            except TimeoutError:
-                pass
+        async with listen(run_id, changed) as pending:
+            lease, seq, summary, reply = None, 0, "", ""
+            refresh_at = 0.0
+            while True:
+                changed.clear()
+                if loop.time() >= refresh_at or pending.empty():
+                    await ensure_turn_listener()
+                    async with sessionmaker() as db:
+                        found = await rows(db, "SELECT state,error,lease_key,preview FROM coach_turn_runs WHERE id=:id", id=run_id)
+                    if not found:
+                        return
+                    row = found[0]
+                    stored = row["preview"] or {}
+                    owner = str(row["lease_key"])
+                    if owner != lease or stored.get("seq", 0) >= seq or row["state"] != "running":
+                        lease = owner
+                        seq = stored.get("seq", 0) if stored.get("lease") == owner else 0
+                        summary, reply = stored.get("summary", ""), stored.get("reply", "")
+                    refresh_at = loop.time() + 1
+                while not pending.empty():
+                    frame = pending.get_nowait()
+                    if row["state"] != "running" or frame["lease"] != lease or frame["seq"] <= seq:
+                        continue
+                    if frame["seq"] != seq + 1 and not frame["reset"]:
+                        continue  # A later database checkpoint restores missed deltas.
+                    seq = frame["seq"]
+                    if frame["reset"] or seq == 1:
+                        summary, reply = "", ""
+                    summary += frame["summary"]
+                    reply += frame["reply"]
+                data = dict(state=row["state"], error=row["error"], summary=summary, reply=reply)
+                if data != previous:
+                    wire = data
+                    if (delta and previous and row["state"] == "running"
+                            and summary.startswith(previous["summary"]) and reply.startswith(previous["reply"])):
+                        wire = dict(data, append=True, summary=summary[len(previous["summary"]):],
+                                    reply=reply[len(previous["reply"]):])
+                    yield {"event": "turn", "data": json.dumps(wire, ensure_ascii=False)}
+                    previous = data
+                if row["state"] not in ("queued", "running", "pausing") or loop.time() >= deadline:
+                    return
+                try:
+                    await asyncio.wait_for(changed.wait(), timeout=max(0.01, refresh_at - loop.time()))
+                except TimeoutError:
+                    pass
 
 
 async def queue_turn(db: AsyncSession, project: int, session_id: int, payload: TurnInput):
