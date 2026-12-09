@@ -198,7 +198,7 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
             requests.append(("semantic_search", decision.semantic_search,
                 lambda q: project_vectors.semantic_search(db, project, owner, q, text_pool=text_pool)))
 
-        if (decision.reply.strip() or decision.save_jobs) and all(tool_key(name, req) in seen_tools for name, req, _ in requests):
+        if decision.reply.strip() and all(tool_key(name, req) in seen_tools for name, req, _ in requests):
             try:
                 # 恢复时工具结果来自日志，编辑仍以当前版本的完整原文校验。
                 for edit in decision.edits:
@@ -273,12 +273,10 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
                 VALUES (:p,:name,:content,true) ON CONFLICT DO NOTHING RETURNING id"""
         if await db.scalar(text(sql), args) is None:
             raise HTTPException(409, "项目记忆已更新，请重新发送")
-    reply = decision.reply.strip()
+    reply = decision.reply
     if decision.save_jobs:
-        jobs = await attach_jobs(db, project, owner, decision.save_jobs,
+        await attach_jobs(db, project, owner, decision.save_jobs,
                                  source="image_upload" if images else "text_paste", reuse=True)
-        receipt = "已保存到目标岗位：" + "、".join(f"「{job['title']}」" for job in jobs)
-        reply = f"{receipt}\n\n{reply}" if reply else receipt
     for role, content in [("user", message), ("assistant", reply)]:
         await db.execute(text("""INSERT INTO coach_messages(project_id,session_id,turn_id,role,content)
             VALUES (:p,:session,:token,:role,:content)"""),

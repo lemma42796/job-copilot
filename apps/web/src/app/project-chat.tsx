@@ -12,8 +12,8 @@ type Run = components['schemas']['RunStatus'];
 type SessionEvent = components['schemas']['SessionEvent'];
 export type SessionItem = components['schemas']['SessionItem'];
 type Mode = 'auto' | 'chat' | 'plan' | 'resume';
-type TurnFrame = SseFrame<'turn', Pick<Run, 'state' | 'error'> & { summary?: string; reply?: string }>;
-type TurnPreview = { id: number; summary?: string; reply?: string };
+type TurnFrame = SseFrame<'turn', Pick<Run, 'state' | 'error'> & { summary?: string; reply?: string; append?: boolean }>;
+type TurnPreview = { id: number; summary?: string; reply?: string; completed?: boolean };
 type Attachment = { uri: string; bytes: number; name: string };
 const NO_ATTACHMENTS: Attachment[] = [];
 const imageTypes = ['image/png', 'image/jpeg', 'image/webp'];
@@ -182,7 +182,8 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   const state = current?.state;
   const isActive = state === 'queued' || state === 'running';
   const streamRunId = isActive || state === 'pausing' ? runId : undefined;
-  const live = streamRunId !== undefined && preview?.id === streamRunId ? preview : undefined;
+  const completedPreview = state === 'succeeded' && preview?.id === runId && preview?.completed && Boolean(preview.reply);
+  const live = completedPreview || (streamRunId !== undefined && preview?.id === streamRunId) ? preview : undefined;
   const canResume = state === 'paused' || state === 'pausing' || state === 'interrupted';
   const open = isActive || canResume;
   const latestInterview = view?.messages.filter(item => item.interview_id).at(-1);
@@ -237,11 +238,22 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
     }
     async function watch() {
       try {
-        const url = `${API_BASE_URL}${path}/turns/${streamRunId}/stream`;
+        const url = `${API_BASE_URL}${path}/turns/${streamRunId}/stream?delta=true`;
         for await (const { data } of streamSse<TurnFrame>(url, { headers: authHeaders(), signal: abort.signal })) {
           if (stopped || revision !== actionRevision.current) return;
-          if (data.state === 'succeeded') break;
-          if (streamRunId !== undefined) setPreview({ id: streamRunId, summary: data.summary, reply: data.reply });
+          if (data.state === 'succeeded') {
+            if (streamRunId !== undefined && data.reply) {
+              setPreview({ id: streamRunId, summary: data.summary, reply: data.reply, completed: true });
+            }
+            break;
+          }
+          if (streamRunId !== undefined) {
+            setPreview(previous => {
+              const base = data.append && previous?.id === streamRunId ? previous : undefined;
+              return { id: streamRunId, summary: (base?.summary ?? '') + (data.summary ?? ''),
+                reply: (base?.reply ?? '') + (data.reply ?? '') };
+            });
+          }
           setView(previous => {
             const run = previous?.run;
             if (!previous || !run || run.id !== streamRunId || (run.state === data.state && run.error === data.error)) {
@@ -365,7 +377,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
         {!view?.messages.length && !pending && <p className="my-auto text-center text-2xl font-medium">
           {ready ? '今天想练什么？' : '正在读取对话…'}
         </p>}
-        {view?.messages.map(item => <div key={item.id} aria-label={item.role === 'user' ? '我' : '教练'}
+        {view?.messages.map((item, index, messages) => completedPreview && index === messages.length - 1 && item.role === 'assistant' ? null : <div key={item.id} aria-label={item.role === 'user' ? '我' : '教练'}
           className={'whitespace-pre-wrap break-words leading-7 ' + (item.role === 'user'
             ? 'max-w-[85%] self-end rounded-apple-lg bg-input px-5 py-2.5' : 'w-full')}>
           <MessageImages path={path} runId={item.image_run_id} count={item.image_count ?? 0} />

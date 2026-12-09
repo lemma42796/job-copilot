@@ -85,10 +85,10 @@ async def handle(run_id, prompts, text_pool: ProjectTextPool) -> None:
                 payload = await project_interview.resolve_mode(db, run, payload,
                                                                prompts[("project_coach", "v1.2.1")])
             if payload.mode in ("start", "answer", "finish"):
-                messages = await project_interview.conduct(db, run, payload, prompts[("project_coach", "v1.2.0")])
+                messages = await project_interview.conduct(db, run, payload, prompts[("project_coach", "v1.2.2")])
             else:
                 messages = await project_coach.coach(db, run, payload.content, payload.mode,
-                    prompts[("project_coach", "v1.6.0")], reasoning_effort=payload.reasoning_effort,
+                    prompts[("project_coach", "v1.6.1")], reasoning_effort=payload.reasoning_effort,
                     images=payload.images, text_pool=text_pool)
             # 回复、项目记忆和回合终态在同一事务中提交。
             assistant = messages[-1]

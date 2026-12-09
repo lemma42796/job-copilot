@@ -8,6 +8,7 @@ import signal
 import structlog
 
 from jobcopilot_api.infra.logging import setup_logging
+from jobcopilot_api.infra.project_live_preview import close as close_live_preview
 from jobcopilot_api.infra.queue import close_queue
 from jobcopilot_api.workers import job_worker, project_chat, project_index
 
@@ -39,6 +40,7 @@ async def _amain() -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
 
     await close_queue()
+    await close_live_preview()
     logger.info("worker_process_stopped")
 
 

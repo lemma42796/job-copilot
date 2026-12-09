@@ -49,6 +49,7 @@ class Criterion(BaseModel):
 
 
 class Report(VisibleOutput):
+    report: str = Field(min_length=1)
     review: str = Field(min_length=1)
     criteria: list[Criterion] = Field(min_length=1)
 
@@ -93,15 +94,13 @@ async def conduct(db, run: TurnRun, payload, prompt):
             system=prompt.system, temperature=0.2,
             reasoning_effort=payload.reasoning_effort,
             user=await fit_prompt(db, run, prompt, context), prompt_version_id=prompt.id,
-            preview_field="review" if action == "finish" else "question")
+            preview_field="report" if action == "finish" else "question")
         if isinstance(response, Report):
-            lines = []
             for item in response.criteria:
                 if not item.quote.strip() or not any(item.quote in answer for answer in answers):
                     raise HTTPException(502, "评分引用未匹配本场作答，请重试")
-                lines.append(f"{item.criterion}　{item.score}/5\n作答原话：“{item.quote}”\n{item.reason}")
             review = response.review
-            reply = "\n\n".join([*lines, f"建议复习：{review}"])
+            reply = response.report
         else:
             reply = response.question
     await run.ready(db, hold=True)
