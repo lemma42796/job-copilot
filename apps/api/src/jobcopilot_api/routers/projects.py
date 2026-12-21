@@ -4,7 +4,7 @@ import json
 from datetime import date, datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -218,8 +218,11 @@ async def get_latest_turn(project: Project, session_id: int, session: Session):
 
 
 @router.post("/{project_id}/sessions/{session_id}/turns", status_code=202, response_model=RunStatus)
-async def submit_turn(payload: TurnInput, project: Project, session_id: int, session: Session):
-    run = await project_sessions.queue_turn(session, project, session_id, payload)
+async def submit_turn(request: Request, user_id: CurrentUserId,
+                      payload: TurnInput, project: Project, session_id: int, session: Session):
+    run = await project_sessions.queue_turn(
+        session, project, session_id, payload, owner=user_id,
+        recovery_prompt=request.app.state.prompt_versions[("project_control", "v1.0.0")])
     await session.commit()
     return run
 
@@ -415,13 +418,16 @@ async def update_resume(resume_id: int, payload: ResumeInput, project: Project,
 
 
 @router.post("/{project_id}/turns")
-async def coach_turn(payload: TurnInput, project: Project, session: Session):
+async def coach_turn(request: Request, user_id: CurrentUserId,
+                      payload: TurnInput, project: Project, session: Session):
     """兼容原项目对话接口，新界面通过会话接口提交并查询进度。"""
     session_id = await project_sessions.get_default(session, project)
     prior = await project_sessions.saved_turn(session, session_id, payload.turn_id)
     if prior:
         return prior
-    run = await project_sessions.queue_turn(session, project, session_id, payload)
+    run = await project_sessions.queue_turn(
+        session, project, session_id, payload, owner=user_id,
+        recovery_prompt=request.app.state.prompt_versions[("project_control", "v1.0.0")])
     token = run["turn_id"]
     await session.commit()
     while run["state"] in ("queued", "running", "pausing"):

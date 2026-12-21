@@ -11,13 +11,15 @@ from pydantic import BaseModel, Field, StringConstraints, model_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from jobcopilot_api.infra.llm import get_llm_client
 from jobcopilot_api.infra.project_live_preview import listen
 from jobcopilot_api.infra.project_turn_notifications import ensure_turn_listener, subscribe
-from jobcopilot_api.llm.tiers import ReasoningEffort
+from jobcopilot_api.infra.prompts import LoadedPrompt, render_user
+from jobcopilot_api.llm.tiers import ReasoningEffort, Tier
+from jobcopilot_api.services.billing_service import assert_can_spend
 from jobcopilot_api.settings import settings
 
 TurnState = Literal["queued", "running", "pausing", "paused", "interrupted", "succeeded", "failed"]
-RESUME_COMMANDS = {"继续", "恢复", "继续思考", "恢复思考", "请继续", "请恢复"}
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_IMAGE_TOTAL = 8 * 1024 * 1024
 RUN_FIELDS = """id, turn_id, state, error, payload->>'content' AS content,
@@ -255,30 +257,33 @@ async def observe_turn(sessionmaker, run_id: int, *, delta=False):
                     pass
 
 
-async def queue_turn(db: AsyncSession, project: int, session_id: int, payload: TurnInput):
-    await require_session(db, project, session_id, lock=True)
-    existing = await rows(db, f"""SELECT {RUN_FIELDS} FROM coach_turn_runs
-        WHERE session_id=:id AND turn_id=:token""", id=session_id, token=payload.turn_id)
-    if existing:
-        return existing[0]
+class RecoveryIntent(BaseModel):
+    action: Literal["resume", "keep"]
 
-    command = payload.content.strip(" \t\r\n。！!？?，,")
-    is_resume = payload.mode == "auto" and not payload.images and command in RESUME_COMMANDS
-    command_key = f"command:{payload.turn_id}"
-    if is_resume:
-        previous = await rows(db, f"""SELECT {RUN_FIELDS} FROM coach_turn_runs WHERE id=(
+
+async def prior_submission(db, session_id, token):
+    # 无论原任务是否已完成，重复提交同一条控制消息都返回原任务。
+    found = await rows(db, f"""SELECT {RUN_FIELDS} FROM coach_turn_runs
+        WHERE session_id=:id AND (turn_id=:token OR id=(
             SELECT run_id FROM coach_session_events WHERE session_id=:id
-                AND kind='user_control' AND step_key=:key)""", id=session_id, key=command_key)
-        if previous:
-            return previous[0]
+                AND kind='user_control' AND step_key=:key))""",
+        id=session_id, token=token, key=f"command:{token}")
+    return found[0] if found else None
+
+
+async def queue_turn(db: AsyncSession, project: int, session_id: int, payload: TurnInput,
+                     *, recovery_prompt: LoadedPrompt | None = None, owner: int | None = None):
+    await require_session(db, project, session_id, lock=True)
+    existing = await prior_submission(db, session_id, payload.turn_id)
+    if existing:
+        return existing
 
     current = await latest_run(db, session_id, open_only=True, lock=True)
     if current:
-        if is_resume:
-            await add_event(db, session_id, "user_control", {"content": payload.content},
-                            run_id=current["id"], key=command_key)
-            return await control_locked(db, session_id, current, "resume")
-        raise HTTPException(409, "当前会话还有未完成的回复，请先恢复该回复或开启新会话")
+        if (current["state"] not in ("paused", "pausing", "interrupted") or payload.mode != "auto"
+                or payload.images or recovery_prompt is None or owner is None):
+            raise HTTPException(409, "当前会话还有未完成的回复，请先恢复该回复或开启新会话")
+        return await resolve_recovery(db, project, session_id, current, payload, recovery_prompt, owner)
 
     created = await rows(db, f"""INSERT INTO coach_turn_runs(session_id,turn_id,payload,state)
         VALUES (:id,:token,CAST(:payload AS jsonb),'queued')
@@ -296,6 +301,36 @@ async def queue_turn(db: AsyncSession, project: int, session_id: int, payload: T
     await add_event(db, session_id, "user_message", event, run_id=run["id"])
     await add_event(db, session_id, "queued", {}, run_id=run["id"])
     return run
+
+
+async def resolve_recovery(db, project, session_id, current, payload, prompt, owner):
+    event_sql = text("SELECT max(id) FROM coach_session_events WHERE session_id=:session")
+    snapshot = await db.scalar(event_sql, {"session": session_id})
+    # 模型推理期间不占用连接或持有会话锁。回来后核对任务和事件版本。
+    await db.commit()
+    context = {"state": current["state"], "original_request": current["content"], "message": payload.content}
+    await assert_can_spend(owner)
+    result = await get_llm_client().complete(
+        feature="project_coach", tier=Tier.CHEAP, user_id=owner, related_id=project,
+        related_entity="coach_project", trace_id=payload.turn_id.hex, system=prompt.system,
+        user=render_user(prompt.user_template, context=json.dumps(context, ensure_ascii=False)),
+        response_schema=RecoveryIntent, reasoning_effort="none", prompt_version_id=prompt.id)
+    if not isinstance(result.parsed, RecoveryIntent):
+        raise HTTPException(502, "无法判断是否恢复，请重试")
+
+    await require_session(db, project, session_id, lock=True)
+    existing = await prior_submission(db, session_id, payload.turn_id)
+    if existing:
+        return existing
+    locked = await latest_run(db, session_id, open_only=True, lock=True)
+    if (not locked or locked["id"] != current["id"]
+            or await db.scalar(event_sql, {"session": session_id}) != snapshot):
+        raise HTTPException(409, "任务状态已变化，请刷新后重试")
+    if result.parsed.action != "resume":
+        raise HTTPException(409, "已保留当前进度。如需另提问题，请开启新会话。")
+    await add_event(db, session_id, "user_control", {"content": payload.content},
+                    run_id=locked["id"], key=f"command:{payload.turn_id}")
+    return await control_locked(db, session_id, locked, "resume")
 
 
 async def control_locked(db, session_id, current, action):

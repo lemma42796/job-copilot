@@ -38,15 +38,11 @@ const statusLabels: Record<Run['state'], string> = {
   queued: '等待执行…',
   running: '正在生成回复…',
   pausing: '正在保存当前步骤…',
-  paused: '已暂停，点击「继续」或输入“继续”即可恢复。',
-  interrupted: '本轮执行中断，点击「继续」或输入“继续”即可恢复。',
+  paused: '已暂停，点击「继续」或告诉我是否要接着完成。',
+  interrupted: '本轮执行中断，点击「继续」或告诉我是否要接着完成。',
   succeeded: '',
   failed: '本轮执行失败。',
 };
-const resumeCommands = new Set(['继续', '恢复', '继续思考', '恢复思考', '请继续', '请恢复']);
-function isResume(text: string) {
-  return resumeCommands.has(text.trim().replace(/^[。！!？?，,]+|[。！!？?，,]+$/g, '').trim());
-}
 
 function readImage(file: File): Promise<Attachment> {
   return new Promise((resolve, reject) => {
@@ -128,8 +124,8 @@ function VoiceResume({ onResume }: { onResume: (transcript: string) => void }) {
     instance.lang = 'zh-CN';
     instance.onresult = event => {
       const transcript = event.results[0]?.[0]?.transcript ?? '';
-      if (isResume(transcript)) onResume(transcript);
-      else setError('请说“继续”或“恢复”。');
+      if (transcript.trim()) onResume(transcript);
+      else setError('未听清，请再说一次。');
     };
     instance.onerror = () => setError('语音识别不可用，可以直接输入“继续”。');
     instance.onend = () => { recognition.current = null; setListening(false); };
@@ -145,7 +141,7 @@ function VoiceResume({ onResume }: { onResume: (transcript: string) => void }) {
   return <>
     {error && <span role="status" className="text-xs text-muted">{error}</span>}
     <button type="button" className="rounded-full p-2 hover:bg-input" aria-label="语音恢复"
-      title={listening ? '正在听…' : '说“继续”以恢复'} disabled={listening} onClick={listen}>
+      title={listening ? '正在听…' : '说出你的恢复请求'} disabled={listening} onClick={listen}>
       <Mic size={18} className={listening ? 'text-danger' : undefined} />
     </button>
   </>;
@@ -186,6 +182,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   const live = completedPreview || (streamRunId !== undefined && preview?.id === streamRunId) ? preview : undefined;
   const canResume = state === 'paused' || state === 'pausing' || state === 'interrupted';
   const open = isActive || canResume;
+  const showControl = isActive || (canResume && !message.trim());
   const latestInterview = view?.messages.filter(item => item.interview_id).at(-1);
   const interview = latestInterview?.interview_action !== 'finish' ? latestInterview : undefined;
   const pending = state !== 'succeeded' ? current : undefined;
@@ -330,7 +327,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
 
   async function send(content: string, mode: Mode, images = NO_ATTACHMENTS) {
     if (!ready || (!content.trim() && !images.length) || actionRef.current || readingRef.current) return;
-    if (open && (!canResume || images.length || mode !== 'auto' || !isResume(content))) return;
+    if (open && (!canResume || images.length || mode !== 'auto')) return;
     if (images.length && !canAttach) return;
     if (request.current?.content !== content || request.current.mode !== mode || request.current.images !== images) {
       request.current = { content, mode, images, id: crypto.randomUUID() };
@@ -419,7 +416,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
               onClick={() => { setAttachments(current => current.filter((_, i) => i !== index)); setError(''); }}><X size={14} /></button>
           </div>)}</div>}
         <textarea rows={2} aria-label="项目消息"
-          placeholder={canResume ? '输入“继续”以恢复本轮…' : interview ? '回答面试官…' : '给面试教练发消息…'}
+          placeholder={canResume ? '告诉我是否要接着完成本轮…' : interview ? '回答面试官…' : '给面试教练发消息…'}
           className="w-full resize-none px-2 py-1 outline-none placeholder:text-muted" value={message}
           maxLength={20000} disabled={isActive || Boolean(action)} onChange={event => setMessage(event.target.value)}
           onPaste={event => {
@@ -450,13 +447,10 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
             disabled={open || Boolean(action)} className="rounded-full border-transparent bg-input text-sm font-medium"
             onValueChange={value => { if (isReasoningEffort(value)) onReasoningEffortChange(value); }} />
           {canResume && !action && <VoiceResume onResume={text => void send(text, 'auto')} />}
-          {open ? <button type="button" aria-label={canResume ? '继续' : '暂停思考'}
+          {showControl ? <button type="button" aria-label={canResume ? '继续' : '暂停思考'}
             title={canResume ? '继续' : '暂停思考'}
             className={composerAction + (canResume ? ' px-4 text-sm font-medium' : ' w-10')}
-            disabled={Boolean(action)} onClick={() => {
-              if (canResume && isResume(message)) void send(message, 'auto');
-              else control(canResume ? 'resume' : 'pause');
-            }}>
+            disabled={Boolean(action)} onClick={() => control(canResume ? 'resume' : 'pause')}>
             {canResume ? '继续' : <Square size={14} fill="currentColor" />}
           </button> : <button type="submit" aria-label="发送" title="发送"
             className={composerAction + ' w-10'}

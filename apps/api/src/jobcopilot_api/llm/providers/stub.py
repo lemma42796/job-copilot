@@ -41,6 +41,8 @@ def _tokens(*texts: str) -> int:
 
 
 def _project_reply(request: ProviderRequest) -> str:
+    if request.system.startswith("你负责判断用户是否希望恢复"):
+        return json.dumps({"action": "keep"})
     if "你负责压缩面试教练" in request.system:
         return json.dumps({"summary": "stub 会话摘要"}, ensure_ascii=False)
     if "你为项目对话识别" not in request.system and "你是一对一模拟面试的面试官" not in request.system:
@@ -48,12 +50,8 @@ def _project_reply(request: ProviderRequest) -> str:
 
     context, _ = json.JSONDecoder().raw_decode(request.user.lstrip())
     if "in_interview" in context:
-        message = context["message"].strip()
-        if context["in_interview"]:
-            action = "finish" if message.startswith(("结束", "退出")) else "answer"
-        else:
-            action = "start" if message.startswith(("开始模拟", "模拟面试")) else "chat"
-        return json.dumps({"action": action})
+        # 固定测试响应，不根据用户措辞模拟意图识别。
+        return json.dumps({"action": "answer" if context["in_interview"] else "chat"})
     if context["action"] == "finish":
         answer = next((item["content"] for item in reversed(context["history"])
                        if item.get("interview_action") == "answer" and item["role"] == "user"), None)
