@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Mic, Paperclip, Square, X } from 'lucide-react';
+import { ArrowUp, Mic, Paperclip, Play, Square, X } from 'lucide-react';
 import { Select } from '@/components/ui/select';
 import { API_BASE_URL, authHeaders, jsonFetch } from '@/lib/api';
 import { streamSse, type SseFrame } from '@/lib/sse';
@@ -39,7 +39,7 @@ const statusLabels: Record<Run['state'], string> = {
   running: '正在生成回复…',
   pausing: '正在保存当前步骤…',
   paused: '已暂停，点击「继续」或告诉我是否要接着完成。',
-  interrupted: '本轮执行中断，点击「继续」或告诉我是否要接着完成。',
+  interrupted: '本轮执行中断，可发送“继续”恢复本轮，或新开会话重试。',
   succeeded: '',
   failed: '本轮执行失败。',
 };
@@ -180,9 +180,10 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   const streamRunId = isActive || state === 'pausing' ? runId : undefined;
   const completedPreview = state === 'succeeded' && preview?.id === runId && preview?.completed && Boolean(preview.reply);
   const live = completedPreview || (streamRunId !== undefined && preview?.id === streamRunId) ? preview : undefined;
-  const canResume = state === 'paused' || state === 'pausing' || state === 'interrupted';
+  const isPaused = state === 'paused' || state === 'pausing';
+  const canResume = isPaused || state === 'interrupted';
   const open = isActive || canResume;
-  const showControl = isActive || (canResume && !message.trim());
+  const showControl = isActive || (isPaused && !message.trim());
   const latestInterview = view?.messages.filter(item => item.interview_id).at(-1);
   const interview = latestInterview?.interview_action !== 'finish' ? latestInterview : undefined;
   const pending = state !== 'succeeded' ? current : undefined;
@@ -447,11 +448,11 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
             disabled={open || Boolean(action)} className="rounded-full border-transparent bg-input text-sm font-medium"
             onValueChange={value => { if (isReasoningEffort(value)) onReasoningEffortChange(value); }} />
           {canResume && !action && <VoiceResume onResume={text => void send(text, 'auto')} />}
-          {showControl ? <button type="button" aria-label={canResume ? '继续' : '暂停思考'}
-            title={canResume ? '继续' : '暂停思考'}
-            className={composerAction + (canResume ? ' px-4 text-sm font-medium' : ' w-10')}
-            disabled={Boolean(action)} onClick={() => control(canResume ? 'resume' : 'pause')}>
-            {canResume ? '继续' : <Square size={14} fill="currentColor" />}
+          {showControl ? <button type="button" aria-label={isPaused ? '继续' : '暂停思考'}
+            title={isPaused ? '继续' : '暂停思考'}
+            className={composerAction + ' w-10'}
+            disabled={Boolean(action)} onClick={() => control(isPaused ? 'resume' : 'pause')}>
+            {isPaused ? <Play size={16} fill="currentColor" /> : <Square size={14} fill="currentColor" />}
           </button> : <button type="submit" aria-label="发送" title="发送"
             className={composerAction + ' w-10'}
             disabled={!ready || (!message.trim() && !attachments.length) || Boolean(action) || readingImages}><ArrowUp size={20} /></button>}
