@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     llm_cache_enabled: bool = Field(default=True)
 
     # 同一进程内的文本生成和向量化请求共享并发上限。
+    project_redis_url: str = ""
     llm_redis_url: str = ""
     llm_quota_account: str = Field(default="default", pattern=r"^[A-Za-z0-9_-]+$")
     llm_tpm: int = Field(default=5_000_000, ge=1)

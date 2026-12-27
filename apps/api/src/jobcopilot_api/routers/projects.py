@@ -230,7 +230,10 @@ async def submit_turn(request: Request, user_id: CurrentUserId,
 @router.get("/{project_id}/sessions/{session_id}/turns/{run_id}/stream", summary="订阅项目对话输出",
             response_class=EventSourceResponse,
             responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}})
-async def stream_turn(project_id: int, session_id: int, run_id: int, user_id: CurrentUserId, delta: bool = False) -> EventSourceResponse:
+async def stream_turn(
+    project_id: int, session_id: int, run_id: int, user_id: CurrentUserId, delta: bool = False,
+    cursor: Annotated[str, Query(pattern=r"^(?:[0-9a-f-]{36}:[1-9][0-9]{0,15}-0)?$")] = "",
+) -> EventSourceResponse:
     sessionmaker = get_sessionmaker()
     async with sessionmaker() as db:
         found = await db.scalar(text("""SELECT r.id FROM coach_turn_runs r
@@ -239,7 +242,7 @@ async def stream_turn(project_id: int, session_id: int, run_id: int, user_id: Cu
             dict(run=run_id, session=session_id, project=project_id, owner=user_id))
     if found is None:
         raise HTTPException(404, "找不到对话")
-    return EventSourceResponse(project_sessions.observe_turn(sessionmaker, run_id, delta=delta))
+    return EventSourceResponse(project_sessions.observe_turn(sessionmaker, run_id, delta=delta, cursor=cursor), ping=10)
 
 
 @router.get("/{project_id}/sessions/{session_id}/turns/{run_id}/images/{image_index}")

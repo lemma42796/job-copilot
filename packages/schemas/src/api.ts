@@ -2015,7 +2015,10 @@ export interface operations {
     };
     readonly stream_turn_api_projects__project_id__sessions__session_id__turns__run_id__stream_get: {
         readonly parameters: {
-            readonly query?: never;
+            readonly query?: {
+                readonly delta?: boolean;
+                readonly cursor?: string;
+            };
             readonly header?: {
                 readonly authorization?: string | null;
                 readonly "x-user-id"?: string | null;

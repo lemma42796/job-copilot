@@ -12,8 +12,11 @@ type Run = components['schemas']['RunStatus'];
 type SessionEvent = components['schemas']['SessionEvent'];
 export type SessionItem = components['schemas']['SessionItem'];
 type Mode = 'auto' | 'chat' | 'plan' | 'resume';
-type TurnFrame = SseFrame<'turn', Pick<Run, 'state' | 'error'> & { summary?: string; reply?: string; append?: boolean }>;
-type TurnPreview = { id: number; summary?: string; reply?: string; completed?: boolean };
+type TurnOutput = { summary: string; reply: string };
+type TurnPosition = { lease: string; seq: number; message_id: string };
+type TurnFrame = SseFrame<'turn', Pick<Run, 'state' | 'error'> &
+  Partial<TurnOutput & TurnPosition> & { append?: boolean }>;
+type TurnPreview = TurnOutput & TurnPosition & { id: number };
 type Attachment = { uri: string; bytes: number; name: string };
 const NO_ATTACHMENTS: Attachment[] = [];
 const imageTypes = ['image/png', 'image/jpeg', 'image/webp'];
@@ -159,6 +162,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   onTurnOpen: (open: boolean) => void;
 }) {
   const [view, setView] = useState<SessionView>();
+  const applied = useRef<TurnPreview | undefined>(undefined);
   const [preview, setPreview] = useState<TurnPreview>();
   const [message, setMessage] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>(NO_ATTACHMENTS);
@@ -178,8 +182,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   const state = current?.state;
   const isActive = state === 'queued' || state === 'running';
   const streamRunId = isActive || state === 'pausing' ? runId : undefined;
-  const completedPreview = state === 'succeeded' && preview?.id === runId && preview?.completed && Boolean(preview.reply);
-  const live = completedPreview || (streamRunId !== undefined && preview?.id === streamRunId) ? preview : undefined;
+  const live = preview?.id === streamRunId ? preview : undefined;
   const isPaused = state === 'paused' || state === 'pausing';
   const canResume = isPaused || state === 'interrupted';
   const open = isActive || canResume;
@@ -202,16 +205,17 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   }, [view?.messages, pending?.id, live?.summary, live?.reply]);
   useEffect(() => {
     if (!path || action) return;
+    const sessionPath = path;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     const abort = new AbortController();
     const revision = actionRevision.current;
     async function poll() {
       try {
-        const latest = ready ? await jsonFetch<Run | null>(path + '/turns/latest', { signal: abort.signal }) : null;
+        const latest = ready ? await jsonFetch<Run | null>(sessionPath + '/turns/latest', { signal: abort.signal }) : null;
         if (stopped || revision !== actionRevision.current) return;
         if (!ready || (latest?.id !== runId) || (latest?.state === 'succeeded' && state !== 'succeeded')) {
-          const updated = await jsonFetch<SessionView>(path, { signal: abort.signal });
+          const updated = await jsonFetch<SessionView>(sessionPath, { signal: abort.signal });
           if (stopped || revision !== actionRevision.current) return;
           const submitted = request.current;
           if (submitted && submitted.id === updated.run?.turn_id) {
@@ -236,21 +240,31 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
     }
     async function watch() {
       try {
-        const url = `${API_BASE_URL}${path}/turns/${streamRunId}/stream?delta=true`;
+        if (streamRunId === undefined) return;
+        const saved = applied.current;
+        const cursor = saved?.id === streamRunId ? '&cursor=' + encodeURIComponent(saved.lease + ':' + saved.message_id) : '';
+        const url = `${API_BASE_URL}${sessionPath}/turns/${streamRunId}/stream?delta=true${cursor}`;
         for await (const { data } of streamSse<TurnFrame>(url, { headers: authHeaders(), signal: abort.signal })) {
           if (stopped || revision !== actionRevision.current) return;
-          if (data.state === 'succeeded') {
-            if (streamRunId !== undefined && data.reply) {
-              setPreview({ id: streamRunId, summary: data.summary, reply: data.reply, completed: true });
+          if (data.state === 'succeeded') break; // poll loads the committed messages and summary together.
+          const { lease, seq, message_id, summary, reply } = data;
+          const base = applied.current;
+          if (lease && seq !== undefined && message_id && summary !== undefined && reply !== undefined) {
+            if (base?.id === streamRunId && base.lease === lease && seq <= base.seq) continue;
+            if (data.append && (base?.id !== streamRunId || base.lease !== lease || seq !== base.seq + 1)) {
+              applied.current = undefined;
+              break;
             }
-            break;
-          }
-          if (streamRunId !== undefined) {
-            setPreview(previous => {
-              const base = data.append && previous?.id === streamRunId ? previous : undefined;
-              return { id: streamRunId, summary: (base?.summary ?? '') + (data.summary ?? ''),
-                reply: (base?.reply ?? '') + (data.reply ?? '') };
-            });
+            const next = {
+              id: streamRunId, lease, seq, message_id,
+              summary: (data.append ? base?.summary ?? '' : '') + summary,
+              reply: (data.append ? base?.reply ?? '' : '') + reply,
+            };
+            applied.current = next;
+            setPreview(next);
+          } else if (base && (base.id !== streamRunId || base.lease !== lease)) {
+            applied.current = undefined;
+            setPreview(undefined);
           }
           setView(previous => {
             const run = previous?.run;
@@ -279,7 +293,10 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
     try {
       const saved = await fetchRun();
       after?.();
-      if (saved.state === 'queued') setPreview(undefined);
+      if (saved.state === 'queued') {
+        applied.current = undefined;
+        setPreview(undefined);
+      }
       if (saved.state === 'succeeded') {
         setView(await jsonFetch<SessionView>(path));
         onTurnFinished();
@@ -375,7 +392,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
         {!view?.messages.length && !pending && <p className="my-auto text-center text-2xl font-medium">
           {ready ? '今天想练什么？' : '正在读取对话…'}
         </p>}
-        {view?.messages.map((item, index, messages) => completedPreview && index === messages.length - 1 && item.role === 'assistant' ? null : <div key={item.id} aria-label={item.role === 'user' ? '我' : '教练'}
+        {view?.messages.map(item => <div key={item.id} aria-label={item.role === 'user' ? '我' : '教练'}
           className={'whitespace-pre-wrap break-words leading-7 ' + (item.role === 'user'
             ? 'max-w-[85%] self-end rounded-apple-lg bg-input px-5 py-2.5' : 'w-full')}>
           <MessageImages path={path} runId={item.image_run_id} count={item.image_count ?? 0} />

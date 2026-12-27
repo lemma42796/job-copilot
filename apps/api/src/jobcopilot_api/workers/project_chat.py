@@ -1,5 +1,6 @@
 """RabbitMQ 投递项目会话回合，归属、进度和租约以数据库为准。"""
 import asyncio
+from time import monotonic
 from uuid import uuid4
 
 import structlog
@@ -17,7 +18,8 @@ from jobcopilot_api.services.project_turn import RunStopped, TurnRun
 from jobcopilot_api.settings import settings
 
 log = structlog.get_logger(__name__)
-LEASE_TIME = "interval '45 seconds'"
+LEASE_SECONDS = 45
+LEASE_TIME = f"interval '{LEASE_SECONDS} seconds'"
 HEARTBEAT_SECONDS = 10
 
 
@@ -52,10 +54,13 @@ async def heartbeat(run: TurnRun) -> None:
         await asyncio.sleep(HEARTBEAT_SECONDS)
         try:
             async with get_sessionmaker()() as db, db.begin():
+                started = monotonic()
                 renewed = await db.scalar(text(f"""UPDATE coach_turn_runs SET lease_until=now()+{LEASE_TIME}
                     WHERE id=:id AND lease_key=:lease AND lease_until>now() RETURNING id"""), run.lease_params)
             if renewed is None:
+                run.preview.valid_until = 0
                 return
+            run.preview.valid_until = started + LEASE_SECONDS
         except Exception:
             log.exception("coach_heartbeat_failed", run_id=run.id)
 
@@ -63,6 +68,7 @@ async def heartbeat(run: TurnRun) -> None:
 async def handle(run_id, prompts, text_pool: ProjectTextPool) -> None:
     lease = uuid4()
     async with get_sessionmaker()() as db, db.begin():
+        started = monotonic()
         claimed = await rows(db, f"""UPDATE coach_turn_runs r
             SET state='running',preview=NULL,lease_key=:lease,lease_until=now()+{LEASE_TIME}
             FROM coach_sessions s JOIN coach_projects p ON p.id=s.project_id
@@ -75,6 +81,8 @@ async def handle(run_id, prompts, text_pool: ProjectTextPool) -> None:
                       prompts[("coach_session_summary", "v1.0.0")])
         await add_event(db, run.session_id, "running", {}, run_id=run.id)
 
+    run.preview.valid_until = started + LEASE_SECONDS
+    publisher = asyncio.create_task(run.preview.publish())
     pulse = asyncio.create_task(heartbeat(run))
     try:
         async with get_sessionmaker()() as db:
@@ -104,7 +112,9 @@ async def handle(run_id, prompts, text_pool: ProjectTextPool) -> None:
         await record_failure(run, exc)
     finally:
         pulse.cancel()
-        await asyncio.gather(pulse, return_exceptions=True)
+        publisher.cancel()
+        await asyncio.gather(pulse, publisher, return_exceptions=True)
+        await run.preview.finish()
 
 
 async def record_failure(run: TurnRun, exc: Exception) -> None:

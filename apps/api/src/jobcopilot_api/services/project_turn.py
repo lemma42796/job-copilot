@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from pydantic_core import from_json
 from sqlalchemy import text
 
-from jobcopilot_api.infra.project_live_preview import publish
+from jobcopilot_api.infra.project_live_preview import Preview
 from jobcopilot_api.infra.llm import get_llm_client
 from jobcopilot_api.infra.prompts import LoadedPrompt
 from jobcopilot_api.services.billing_service import assert_can_spend
@@ -40,11 +40,10 @@ class TurnRun:
     lease: UUID
     summary_prompt: LoadedPrompt
     steps: dict = field(default_factory=dict)
-    preview: tuple[str, str] = field(default=("", ""), init=False)
+    preview: Preview = field(init=False)
 
-    preview_seq: int = 0
-    saved_seq: int = -1
-    checkpoint_at: float = 0.0
+    def __post_init__(self):
+        self.preview = Preview(self.id, str(self.lease))
 
     async def _lock_state(self, db):
         state = await db.scalar(text("""SELECT state FROM coach_turn_runs
@@ -69,8 +68,12 @@ class TurnRun:
 
     async def end(self, db, state, error=None):
         await db.execute(text("""UPDATE coach_turn_runs
-            SET state=:state, error=:error, lease_key=NULL, lease_until=NULL
-            WHERE id=:id AND lease_key=:lease"""), {**self.lease_params, "state": state, "error": error})
+            SET state=:state, error=:error, lease_key=NULL, lease_until=NULL,
+                preview=CAST(:preview AS jsonb)
+            WHERE id=:id AND lease_key=:lease"""), {
+                **self.lease_params, "state": state, "error": error,
+                "preview": json.dumps({"summary": self.preview.current[0]}) if state == "succeeded" else None,
+            })
         await add_event(db, self.session_id, state, {"error": error} if error else {}, run_id=self.id)
 
     async def step(self, db, key, kind, perform, *, details=None):
@@ -86,28 +89,8 @@ class TurnRun:
         self.steps[key] = result
         return result
 
-    async def set_preview(self, db, summary: str, reply: str, *, checkpoint=True):
-        summary, reply = summary.replace("\0", "")[:1200], reply.replace("\0", "")
-        if self.preview != (summary, reply):
-            old_summary, old_reply = self.preview
-            self.preview_seq += 1
-            reset = not (summary.startswith(old_summary) and reply.startswith(old_reply))
-            await publish(self.id, {"lease": str(self.lease), "seq": self.preview_seq, "reset": reset,
-                "summary": summary if reset else summary[len(old_summary):],
-                "reply": reply if reset else reply[len(old_reply):]})
-            self.preview = (summary, reply)
-        if self.saved_seq == self.preview_seq or (not checkpoint and monotonic() < self.checkpoint_at):
-            return
-        saved = await db.scalar(text("""UPDATE coach_turn_runs SET preview=CAST(:data AS jsonb)
-            WHERE id=:id AND lease_key=:lease AND lease_until>now() AND state='running' RETURNING id"""),
-            {**self.lease_params, "data": json.dumps({"summary": summary, "reply": reply, "seq": self.preview_seq, "lease": str(self.lease)}, ensure_ascii=False)})
-        await db.commit()
-        if saved is not None:
-            self.saved_seq = self.preview_seq
-            self.checkpoint_at = monotonic() + 1
-
-    async def clear_reply_preview(self, db):
-        await self.set_preview(db, self.preview[0], "")
+    def clear_reply_preview(self):
+        self.preview.update(self.preview.current[0], "")
 
     async def model(self, db, key, schema: type[BaseModel], *, tier, system="", user="",
                     temperature=0.0, reasoning_effort=None, prompt_version_id=None, max_tokens=None,
@@ -121,7 +104,7 @@ class TurnRun:
         async def reset_preview():
             nonlocal attempt, published, last_update, next_parse
             if attempt:
-                await self.set_preview(db, "", "")
+                self.preview.update("", "")
             attempt += 1
             pieces.clear()
             published = ("", "")
@@ -150,7 +133,7 @@ class TurnRun:
             first_text = any(current.strip() and not previous.strip()
                              for current, previous in zip(snapshot, published, strict=True))
             if snapshot != published and (first_text or now - last_update >= PREVIEW_INTERVAL):
-                await self.set_preview(db, *snapshot, checkpoint=False)
+                self.preview.update(*snapshot)
                 published, last_update = snapshot, now
 
         async def perform():
@@ -173,7 +156,7 @@ class TurnRun:
             "prompt_version_id": prompt_version_id, "schema": schema.__name__})
         output = schema.model_validate(result["output"])
         if preview_field is not None:
-            await self.set_preview(db, *visible(output.model_dump()))
+            self.preview.update(*visible(output.model_dump()))
         return output
 
     async def load_steps(self, db):

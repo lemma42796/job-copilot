@@ -6,6 +6,7 @@ x-postgres-env: &postgres-env
   POSTGRES_DB: jobcopilot
 
 x-quota-env: &quota-env
+  JOBCOPILOT_PROJECT_REDIS_URL: ${JOBCOPILOT_PROJECT_REDIS_URL:-redis://redis:6379/0}
   JOBCOPILOT_LLM_REDIS_URL: ${JOBCOPILOT_LLM_REDIS_URL-redis://redis:6379/0}
   JOBCOPILOT_LLM_QUOTA_ACCOUNT: ${JOBCOPILOT_LLM_QUOTA_ACCOUNT:-default}
   JOBCOPILOT_LLM_TPM: ${JOBCOPILOT_LLM_TPM:-5000000}
@@ -19,7 +20,9 @@ services:
   redis:
     image: redis:7.2-alpine
     restart: unless-stopped
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    command: ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - redis-data:/data
 
   postgres:
     # Public pgvector image. pgmq will be added in M2 via a custom Dockerfile
@@ -28,7 +31,7 @@ services:
     container_name: jobcopilot-postgres
     restart: unless-stopped
     # P5:连接上限要覆盖所有进程的连接池之和。
-    # api  = gunicorn 4 worker × (pool 20 + overflow 20) = 160
+    # api  = 2 副本 × 2 进程 × (pool 20 + overflow 20) = 160
     # worker = 2 副本 × (pool 10 + overflow 10)          = 40
     # 合计 200,留出余量后取 300。改上面任一参数前先重算这笔账。
     command:
@@ -70,7 +73,8 @@ services:
     build:
       context: .
       dockerfile: docker/api.Dockerfile
-    container_name: jobcopilot-api
+    deploy:
+      replicas: ${JOBCOPILOT_API_REPLICAS:-2}
     restart: unless-stopped
     depends_on:
       redis:
@@ -96,7 +100,7 @@ services:
       # P0/P1:令牌签名密钥与注册赠额。auth_secret 留空时 /api/auth 一律 401。
       JOBCOPILOT_AUTH_SECRET: ${JOBCOPILOT_AUTH_SECRET:-dev-auth-secret-change-in-prod}
       JOBCOPILOT_BILLING_SIGNUP_GRANT_CNY: ${JOBCOPILOT_BILLING_SIGNUP_GRANT_CNY:-5}
-      # P2:每进程连接池。api 是 gunicorn 4 worker → 4 × (20+20) = 160 连接上限。
+      # P2:每进程连接池。api 是 2 副本 × 2 进程 → 4 × (20+20) = 160 连接上限。
       JOBCOPILOT_DB_POOL_SIZE: ${JOBCOPILOT_DB_POOL_SIZE:-20}
       JOBCOPILOT_DB_MAX_OVERFLOW: ${JOBCOPILOT_DB_MAX_OVERFLOW:-20}
       # P4:任务队列。留空则 worker 退化为轮询 jobs 表(仍然多副本安全)。
@@ -109,8 +113,6 @@ services:
       JOBCOPILOT_LANGFUSE_HOST: ${LANGFUSE_HOST:-http://langfuse:3000}
       JOBCOPILOT_LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       JOBCOPILOT_LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
-    ports:
-      - "8000:8000"
 
   # P4:长任务执行进程。不监听端口,按队列深度独立扩副本。
   # 不设 container_name —— 有了它 replicas > 1 会因为名字冲突起不来。
@@ -158,27 +160,25 @@ services:
     container_name: jobcopilot-web
     restart: unless-stopped
     depends_on:
-      - api
+      - nginx
     environment:
       NEXT_PUBLIC_API_BASE_URL: http://localhost:8000
-      INTERNAL_API_BASE_URL: http://api:8000
+      INTERNAL_API_BASE_URL: http://nginx:8000
       HOSTNAME: 0.0.0.0
     ports:
       - "3000:3000"
 
-  caddy:
-    image: caddy:2.8-alpine
-    container_name: jobcopilot-caddy
+  nginx:
+    image: nginx:1.28-alpine
     restart: unless-stopped
     depends_on:
       - api
-      - web
     ports:
       - "80:80"
+      - "8000:8000"
     volumes:
-      - ./docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data
-      - caddy-config:/config
+      - ./docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./docker/nginx/stream.inc:/etc/nginx/stream.inc:ro
 
   # Langfuse v2 自部署(docs/TECH_DESIGN.md + README / AGENTS.md)。
   # image tag 锁 v2:v3 拆出 redis/clickhouse/minio 4 服务,会把
@@ -223,6 +223,5 @@ services:
 volumes:
   postgres-data:
   rabbitmq-data:
-  caddy-data:
-  caddy-config:
+  redis-data:
   langfuse-data:

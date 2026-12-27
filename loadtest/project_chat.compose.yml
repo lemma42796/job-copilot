@@ -1,6 +1,7 @@
-# 与仓库 Compose 合用，仅启动 postgres、rabbitmq、redis、api 和 worker。
+# 与仓库 Compose 合用，仅启动 postgres、rabbitmq、redis、nginx、api 和 worker。
 x-project-chat-env: &project-chat-env
   JOBCOPILOT_ENV: test
+  JOBCOPILOT_PROJECT_REDIS_URL: redis://redis:6379/0
   JOBCOPILOT_LLM_REDIS_URL: redis://redis:6379/0
   JOBCOPILOT_LLM_PROVIDER: stub
   JOBCOPILOT_STUB_PROJECT_CHAT_LOADTEST: "true"
@@ -25,10 +26,12 @@ services:
     environment:
       RABBITMQ_DEFAULT_USER: jobcopilot
       RABBITMQ_DEFAULT_PASS: jobcopilot
-  api:
-    container_name: !reset null
+  nginx:
     ports: !override
       - "127.0.0.1:18000:8000"
+  api:
+    deploy:
+      replicas: ${PROJECT_CHAT_APIS:-2}
     environment:
       <<: *project-chat-env
       JOBCOPILOT_BILLING_SIGNUP_GRANT_CNY: "10000"

@@ -38,11 +38,11 @@ sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/v1/health',timeout=2
 # 的 JSON 序列化、Pydantic 校验、SSE 编码都挤在一个核上;worker 数按容器可用
 # CPU 给。每个 worker 各自持有一个 SQLAlchemy 连接池,所以
 # workers × (db_pool_size + db_max_overflow) 必须小于 PostgreSQL 的
-# max_connections —— 默认 4 × (20 + 20) = 160,搭配 docker/postgres 的
+# max_connections —— 默认 2 个容器 × 2 × (20 + 20) = 160,搭配 docker/postgres 的
 # max_connections=300 有余量。改任一侧前先重算这个乘积。
 CMD ["gunicorn", "jobcopilot_api.main:app", \
      "--worker-class", "uvicorn.workers.UvicornWorker", \
-     "--workers", "4", \
+     "--workers", "2", \
      "--bind", "0.0.0.0:8000", \
      "--timeout", "120", \
      "--graceful-timeout", "30", \

@@ -23,7 +23,7 @@ const terminalStates = new Set(['succeeded', 'failed', 'paused', 'interrupted'])
 
 const help = `用法：node loadtest/project_chat.mjs <up|run|probe|down> [参数]
   up      构建并启动独立 Compose 环境，执行 Alembic 迁移
-          PROJECT_CHAT_WORKERS 默认 4，PROJECT_CHAT_STUB_LATENCY_S 默认 2 秒
+          PROJECT_CHAT_APIS 默认 2，PROJECT_CHAT_WORKERS 默认 4，PROJECT_CHAT_STUB_LATENCY_S 默认 2 秒
           PROJECT_CHAT_WORKER_CONCURRENCY 默认 200（兼容旧变量 PROJECT_CHAT_PREFETCH）
           Worker 的模型与 stub 并发默认跟随此值，可用 PROJECT_CHAT_MODEL_CONCURRENCY
           和 PROJECT_CHAT_STUB_CONCURRENCY 分别覆盖
@@ -92,7 +92,7 @@ function startStack() {
   compose(['up', '-d', '--wait', '--wait-timeout', '120', 'postgres', 'rabbitmq'], live);
   compose(['build', 'api', 'worker'], live);
   compose(['run', '--rm', '--no-deps', '-w', '/app/apps/api', 'api', 'alembic', 'upgrade', 'head'], live);
-  compose(['up', '-d', '--wait', '--wait-timeout', '180', 'api', 'worker'], live);
+  compose(['up', '-d', '--wait', '--wait-timeout', '180', 'nginx', 'api', 'worker'], live);
 }
 
 function stackSettings() {
@@ -118,7 +118,7 @@ print(json.dumps({key: getattr(settings, key) for key in keys}))
     });
   }
   const apis = readService('api');
-  if (apis.length !== 1 || compose(['port', 'api', '8000']) !== '127.0.0.1:18000') {
+  if (compose(['port', 'nginx', '8000']) !== '127.0.0.1:18000') {
     throw new Error('专用 API 未监听 127.0.0.1:18000，请重新执行 up');
   }
   const workers = readService('worker').map(({ job_worker_concurrency, ...settings }) => ({
@@ -132,7 +132,7 @@ print(json.dumps({key: getattr(settings, key) for key in keys}))
     WHERE EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='coach_turn_runs'::regclass
       AND attname='preview' AND NOT attisdropped);`);
   if (!migration) throw new Error('数据库缺少项目对话 SSE 迁移，请先执行 up');
-  return { migration, api: apis[0], worker_count: workers.length, worker: settings[0] };
+  return { migration, api: apis[0], api_count: apis.length, worker_count: workers.length, worker: settings[0] };
 }
 
 function brokerPrefetch(stack, expectedPrefetch) {
@@ -550,7 +550,7 @@ async function run(options) {
     if (resourceStop) {
       await guardExited;
     } else {
-      compose(['stop', '--timeout', '2', 'api', 'worker'], { timeout: 15000 });
+      compose(['stop', '--timeout', '2', 'nginx', 'api', 'worker'], { timeout: 15000 });
       console.error(signal.reason.message);
       process.exitCode = 1;
     }

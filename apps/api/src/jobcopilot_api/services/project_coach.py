@@ -219,13 +219,13 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
                     raise HTTPException(502, str(exc)) from exc
                 invalid_edits.add(invalid)
                 context["tools"].append({"edit_error": str(exc)})
-                await run.clear_reply_preview(db)
+                run.clear_reply_preview()
                 continue
             break
         if not requests:
             raise HTTPException(502, "教练没有回复，也没有请求新的工具操作")
 
-        await run.clear_reply_preview(db)
+        run.clear_reply_preview()
         observations = []
         for name, req, perform in requests:
             key = tool_key(name, req)

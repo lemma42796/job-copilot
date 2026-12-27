@@ -53,7 +53,7 @@ function hostMemory() {
 function stopForResources(reason, sample, error) {
   parentPort.postMessage({ record: 'resource_limit', reason, sample, error });
   try {
-    command('docker', [...composeArgs, 'stop', '--timeout', '2', 'api', 'worker'], 15000);
+    command('docker', [...composeArgs, 'stop', '--timeout', '2', 'nginx', 'api', 'worker'], 15000);
     parentPort.postMessage({ record: 'resource_cleanup', stopped_api_and_workers: true });
   } catch (stopError) {
     parentPort.postMessage({ record: 'resource_cleanup', stopped_api_and_workers: false, error: stopError.message });

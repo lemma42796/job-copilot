@@ -12,7 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from jobcopilot_api.infra.llm import get_llm_client
-from jobcopilot_api.infra.project_live_preview import listen
+from jobcopilot_api.infra import project_live_preview
 from jobcopilot_api.infra.project_turn_notifications import ensure_turn_listener, subscribe
 from jobcopilot_api.infra.prompts import LoadedPrompt, render_user
 from jobcopilot_api.llm.tiers import ReasoningEffort, Tier
@@ -205,56 +205,84 @@ async def session_view(db, session_id):
     return row
 
 
-async def observe_turn(sessionmaker, run_id: int, *, delta=False):
+def turn_frame(row, **output):
+    data = {"state": row["state"], "error": row["error"], **output}
+    return {"event": "turn", "data": json.dumps(data, ensure_ascii=False)}
+
+
+async def observe_turn(sessionmaker, run_id: int, *, delta=False, cursor=""):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + settings.job_sse_idle_timeout_s
     previous = None
+    lease = ""
+    summary = reply = ""
+    position = "0-0"
+    resume = awaiting_snapshot = False
+    refresh_at = 0.0
     with subscribe(run_id) as changed:
-        async with listen(run_id, changed) as pending:
-            lease, seq, summary, reply = None, 0, "", ""
-            refresh_at = 0.0
-            while True:
+        while loop.time() < deadline:
+            if changed.is_set() or loop.time() >= refresh_at:
                 changed.clear()
-                if loop.time() >= refresh_at or pending.empty():
-                    await ensure_turn_listener()
-                    async with sessionmaker() as db:
-                        found = await rows(db, "SELECT state,error,lease_key,preview FROM coach_turn_runs WHERE id=:id", id=run_id)
-                    if not found:
-                        return
-                    row = found[0]
-                    stored = row["preview"] or {}
-                    owner = str(row["lease_key"])
-                    if owner != lease or stored.get("seq", 0) >= seq or row["state"] != "running":
-                        lease = owner
-                        seq = stored.get("seq", 0) if stored.get("lease") == owner else 0
-                        summary, reply = stored.get("summary", ""), stored.get("reply", "")
-                    refresh_at = loop.time() + 1
-                while not pending.empty():
-                    frame = pending.get_nowait()
-                    if row["state"] != "running" or frame["lease"] != lease or frame["seq"] <= seq:
-                        continue
-                    if frame["seq"] != seq + 1 and not frame["reset"]:
-                        continue  # A later database checkpoint restores missed deltas.
-                    seq = frame["seq"]
-                    if frame["reset"] or seq == 1:
-                        summary, reply = "", ""
-                    summary += frame["summary"]
-                    reply += frame["reply"]
-                data = dict(state=row["state"], error=row["error"], summary=summary, reply=reply)
-                if data != previous:
-                    wire = data
-                    if (delta and previous and row["state"] == "running"
-                            and summary.startswith(previous["summary"]) and reply.startswith(previous["reply"])):
-                        wire = dict(data, append=True, summary=summary[len(previous["summary"]):],
-                                    reply=reply[len(previous["reply"]):])
-                    yield {"event": "turn", "data": json.dumps(wire, ensure_ascii=False)}
-                    previous = data
-                if row["state"] not in ("queued", "running", "pausing") or loop.time() >= deadline:
+                await ensure_turn_listener()
+                async with sessionmaker() as db:
+                    found = await rows(db, """SELECT state,error,
+                        CASE WHEN lease_until>now() THEN lease_key END AS lease,
+                        preview->>'summary' AS summary,
+                        CASE WHEN state='succeeded' THEN (
+                            SELECT content FROM coach_messages m WHERE m.session_id=r.session_id
+                            AND m.turn_id=r.turn_id AND m.role='assistant' ORDER BY m.id DESC LIMIT 1
+                        ) END AS reply FROM coach_turn_runs r WHERE id=:id""", id=run_id)
+                if not found:
                     return
+                row = found[0]
+                if row["state"] not in ("queued", "running", "pausing"):
+                    yield turn_frame(row, summary=row["summary"] or "", reply=row["reply"] or "")
+                    return
+                owner = str(row["lease"] or "")
+                if owner != lease:
+                    awaiting_snapshot = False
+                    lease = owner
+                    summary = reply = ""
+                    resume = bool(delta and lease and cursor.startswith(lease + ":"))
+                    position = cursor.split(":")[1] if resume else "0-0"
+                    cursor = ""
+                if previous != (row["state"], lease):
+                    yield turn_frame(row, lease=lease)
+                    previous = row["state"], lease
+                refresh_at = loop.time() + 1
+
+            frames = None
+            if lease and row["state"] == "running":
+                frames = await project_live_preview.read(run_id, lease, position, resume=resume)
+            if frames is None:
+                # Redis disabled or unavailable. PG notifications still wake us on completion.
                 try:
-                    await asyncio.wait_for(changed.wait(), timeout=max(0.01, refresh_at - loop.time()))
+                    await asyncio.wait_for(changed.wait(), max(0.01, refresh_at - loop.time()))
                 except TimeoutError:
                     pass
+                continue
+            if changed.is_set():
+                continue
+            if not frames:
+                continue
+            resume = False
+            for message_id, fields in frames:
+                seq = int(message_id.split("-")[0])
+                reset = fields["reset"] == "1"
+                if not reset and (awaiting_snapshot or seq != int(position.split("-")[0]) + 1):
+                    # The publisher checks stream length and replaces a damaged
+                    # history with a snapshot. Wait for it without replaying in a loop.
+                    position = message_id
+                    awaiting_snapshot = True
+                    continue
+                awaiting_snapshot = False
+                position = message_id
+                if delta or reset:
+                    summary, reply = "", ""
+                summary += fields["summary"]
+                reply += fields["reply"]
+                yield turn_frame(row, summary=summary, reply=reply, append=delta and not reset,
+                                 lease=lease, seq=seq, message_id=message_id)
 
 
 class RecoveryIntent(BaseModel):
