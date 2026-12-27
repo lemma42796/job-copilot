@@ -123,7 +123,7 @@ class DashscopeProvider(Provider):
             raise ValueError("DashscopeProvider requires a non-empty api_key")
         if base_url is None:
             base_url = settings.dashscope_openai_base_url
-        self._client = build_async_openai_client(api_key=api_key, base_url=base_url)
+        self._client = build_async_openai_client(api_key=api_key, base_url=base_url, max_retries=0)
 
     async def complete(
         self,

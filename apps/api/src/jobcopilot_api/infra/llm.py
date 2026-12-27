@@ -17,7 +17,19 @@ from jobcopilot_api.llm.client import BaseLLMClient, CallLogger, LLMClient, Prov
 from jobcopilot_api.llm.db_logger import DBCallLogger
 from jobcopilot_api.llm.providers.dashscope import DashscopeProvider
 from jobcopilot_api.llm.providers.stub import StubProvider
+from jobcopilot_api.llm.quota import Quota
 from jobcopilot_api.settings import settings
+
+_quota: Quota | None = None
+
+
+async def close_quota() -> None:
+    global _quota
+    if _quota is not None:
+        await _quota.redis.aclose()
+        _quota = None
+        reset_client()
+
 
 _client: LLMClient | None = None
 
@@ -31,7 +43,10 @@ def _build_default_provider() -> Provider:
 
 
 def _build_default_client() -> LLMClient:
+    global _quota
     provider = _build_default_provider()
+    if settings.llm_redis_url and _quota is None:
+        _quota = Quota()
     sessionmaker = get_sessionmaker()
     logger: CallLogger = DBCallLogger(sessionmaker=sessionmaker)
     cache_store: CacheStore = (
@@ -41,6 +56,7 @@ def _build_default_client() -> LLMClient:
     )
     return BaseLLMClient(
         provider=provider,
+        quota=_quota,
         logger=logger,
         cache_store=cache_store,
         concurrency_gate_factory=get_llm_admission_gate,

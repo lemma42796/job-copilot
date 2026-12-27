@@ -52,6 +52,14 @@ class Settings(BaseSettings):
     # 成本。需要每次都走真 LLM(prompt 调试 / token 流式)时设 false 关掉。
     llm_cache_enabled: bool = Field(default=True)
 
+    llm_redis_url: str = ""
+    llm_quota_account: str = Field(default="default", pattern=r"^[A-Za-z0-9_-]+$")
+    llm_tpm: int = Field(default=5_000_000, ge=1)
+    llm_rpm: int = Field(default=600, ge=1)
+    llm_warmup_seconds: float = Field(default=30, ge=0)
+    llm_wait_seconds: float = Field(default=90, gt=0)
+    llm_fallback_ratio: float = Field(default=0.8, gt=0, le=1)
+    llm_max_processes: int = Field(default=8, ge=1)
     # 所有文本生成 Agent 共用的进程内并发闸门。它限制的是正在占用上游
     # Provider 的逻辑调用数,避免 JD 分析、出题和面试评分一起把上游额度
     # 与本地连接池打满。单进程 MVP 先采用背压等待,不引入外部队列。

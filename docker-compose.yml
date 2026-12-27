@@ -5,7 +5,22 @@ x-postgres-env: &postgres-env
   POSTGRES_PASSWORD: jobcopilot
   POSTGRES_DB: jobcopilot
 
+x-quota-env: &quota-env
+  JOBCOPILOT_LLM_REDIS_URL: ${JOBCOPILOT_LLM_REDIS_URL-redis://redis:6379/0}
+  JOBCOPILOT_LLM_QUOTA_ACCOUNT: ${JOBCOPILOT_LLM_QUOTA_ACCOUNT:-default}
+  JOBCOPILOT_LLM_TPM: ${JOBCOPILOT_LLM_TPM:-5000000}
+  JOBCOPILOT_LLM_RPM: ${JOBCOPILOT_LLM_RPM:-600}
+  JOBCOPILOT_LLM_WARMUP_SECONDS: ${JOBCOPILOT_LLM_WARMUP_SECONDS:-30}
+  JOBCOPILOT_LLM_WAIT_SECONDS: ${JOBCOPILOT_LLM_WAIT_SECONDS:-90}
+  JOBCOPILOT_LLM_MAX_PROCESSES: ${JOBCOPILOT_LLM_MAX_PROCESSES:-8}
+  JOBCOPILOT_LLM_FALLBACK_RATIO: ${JOBCOPILOT_LLM_FALLBACK_RATIO:-0.8}
+
 services:
+  redis:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+
   postgres:
     # Public pgvector image. pgmq will be added in M2 via a custom Dockerfile
     # when queues are first used (see SQLAlchemy models / Pydantic schemas, ROADMAP M2).
@@ -58,11 +73,15 @@ services:
     container_name: jobcopilot-api
     restart: unless-stopped
     depends_on:
+      redis:
+        condition: service_started
+        required: false
       postgres:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
     environment:
+      <<: *quota-env
       JOBCOPILOT_ENV: ${JOBCOPILOT_ENV:-dev}
       JOBCOPILOT_DATABASE_URL: postgresql+asyncpg://jobcopilot:jobcopilot@postgres:5432/jobcopilot
       JOBCOPILOT_CORS_ALLOW_ORIGINS: '["http://localhost:3000","http://localhost"]'
@@ -102,6 +121,9 @@ services:
       dockerfile: docker/worker.Dockerfile
     restart: unless-stopped
     depends_on:
+      redis:
+        condition: service_started
+        required: false
       postgres:
         condition: service_healthy
       rabbitmq:
@@ -109,6 +131,7 @@ services:
     deploy:
       replicas: ${JOBCOPILOT_WORKER_REPLICAS:-2}
     environment:
+      <<: *quota-env
       JOBCOPILOT_ENV: ${JOBCOPILOT_ENV:-dev}
       JOBCOPILOT_DATABASE_URL: postgresql+asyncpg://jobcopilot:jobcopilot@postgres:5432/jobcopilot
       JOBCOPILOT_DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-${JOBCOPILOT_DASHSCOPE_API_KEY:-}}

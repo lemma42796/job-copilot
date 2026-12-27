@@ -25,6 +25,7 @@ dependencies = [
     "aio-pika>=9.5.5,<10.0",
     "gunicorn>=23.0.0",
     "pypdf>=6.0,<8",
+    "redis>=5.2,<7",
 ]
 
 [project.optional-dependencies]

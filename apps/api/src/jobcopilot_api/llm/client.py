@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from time import monotonic
@@ -37,6 +38,8 @@ from tenacity import (
 )
 from tenacity.wait import wait_base
 
+from jobcopilot_api.llm.quota import Quota
+from jobcopilot_api.settings import settings
 from jobcopilot_api.llm import breaker
 from jobcopilot_api.llm.cache_key import compute_cache_key
 from jobcopilot_api.llm import semantic_cache
@@ -335,6 +338,10 @@ DEFAULT_RETRY_ATTEMPTS = 3
 DEFAULT_RETRY_WAIT: wait_base = wait_exponential(multiplier=0.5, max=4) + wait_random(0, 0.5)
 
 
+class _AdmissionTimeout(Exception):
+    pass
+
+
 class BaseLLMClient:
     """Default `LLMClient` implementation.
 
@@ -356,6 +363,7 @@ class BaseLLMClient:
         self,
         *,
         provider: Provider,
+        quota: Quota | None = None,
         logger: CallLogger | None = None,
         cache_store: CacheStore | None = None,
         retry_attempts: int = DEFAULT_RETRY_ATTEMPTS,
@@ -369,6 +377,7 @@ class BaseLLMClient:
             raise ValueError(
                 "pass max_concurrency or concurrency_gate_factory, not both"
             )
+        self._quota = quota
         self._provider = provider
         self._logger: CallLogger = logger if logger is not None else NoopCallLogger()
         self._cache_store: CacheStore = (
@@ -674,10 +683,55 @@ class BaseLLMClient:
         """Apply process-wide backpressure before touching the provider."""
         # P7:熔断先于闸门 —— 熔断期内连信号量都不该占。
         breaker.check()
-        if self._concurrency_gate_factory is None:
-            return await self._call_with_retry(request, on_token=on_token, on_stream_reset=on_stream_reset)
-        async with self._concurrency_gate_factory():
-            return await self._call_with_retry(request, on_token=on_token, on_stream_reset=on_stream_reset)
+        try:
+            return await self._call_with_retry(
+                request, on_token=on_token, on_stream_reset=on_stream_reset
+            )
+        except _AdmissionTimeout as exc:
+            # Outside tenacity: exhausting the queue budget must not start a new wait.
+            raise LLMTimeoutError("模型请求等待额度超时") from exc
+
+    async def _send_once(
+        self, request: ProviderRequest, on_token: OnTokenCallback | None
+    ) -> ProviderResponse:
+        async with AsyncExitStack() as stack:
+            if self._quota is None:
+                if self._concurrency_gate_factory:
+                    await stack.enter_async_context(self._concurrency_gate_factory())
+                return await self._provider.complete(request, on_token=on_token)
+
+            messages = request.messages if request.messages is not None else [
+                {"role": "system", "content": request.system},
+                {"role": "user", "content": request.user},
+            ]
+            size = len(json.dumps(messages, ensure_ascii=False).encode())
+            try:
+                async with asyncio.timeout(settings.llm_wait_seconds):
+                    gate = self._concurrency_gate_factory() if self._concurrency_gate_factory else None
+                    reservation = await self._quota.acquire(
+                        request.model, (size + 2) // 3, stack, gate
+                    )
+            except TimeoutError as exc:
+                raise _AdmissionTimeout from exc
+
+            async def track(piece: str) -> None:
+                reservation.output_bytes += len(piece.encode())
+                if on_token is not None:
+                    await on_token(piece)
+
+            try:
+                response = await self._provider.complete(
+                    request, on_token=track if on_token is not None else None
+                )
+                if response.tokens_in:
+                    reservation.actual = response.tokens_in + response.tokens_out
+                else:
+                    reservation.output_bytes = max(
+                        reservation.output_bytes, len(response.content.encode())
+                    )
+                return response
+            finally:
+                await reservation.settle()
 
     async def _call_with_retry(
         self,
@@ -696,7 +750,7 @@ class BaseLLMClient:
                 if on_stream_reset is not None:
                     await on_stream_reset()
                 try:
-                    resp = await self._provider.complete(request, on_token=on_token)
+                    resp = await self._send_once(request, on_token)
                 except LLMUpstreamError as exc:
                     if exc.upstream_status_code == 429:
                         breaker.record_rate_limited()
