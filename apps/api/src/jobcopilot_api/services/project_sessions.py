@@ -282,6 +282,7 @@ async def observe_turn(sessionmaker, run_id: int, *, delta=False, cursor=""):
                 summary += fields["summary"]
                 reply += fields["reply"]
                 yield turn_frame(row, summary=summary, reply=reply, append=delta and not reset,
+                                 tool=fields.get("tool"), tool_state=fields.get("tool_state"),
                                  lease=lease, seq=seq, message_id=message_id)
 
 

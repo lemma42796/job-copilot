@@ -129,7 +129,24 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
             else:
                 return {"error": "同参数的工具请求连续中断，请改用其他参数", "matches": []}
             await project_search.check_owner(db, project, owner)
-            return await perform(req)
+            # Only actual invocations reach here. Replayed steps skip invoke entirely.
+            tool = name
+            if name == "read_section" and req.name in sources:
+                tool = "read_resume" if req.name == "简历/当前" else "read_jd"
+            run.preview.set_tool(tool, "running")
+            try:
+                output = await perform(req)
+            except Exception:
+                run.preview.set_tool(tool, "failed")
+                raise
+            state = "completed"
+            if isinstance(output, dict):
+                if output.get("status") == "indexing":
+                    state = "indexing"
+                elif "error" in output or output.get("status", "ready") != "ready":
+                    state = "failed"
+            run.preview.set_tool(tool, state)
+            return output
 
         result = await run.step(db, key, "tool_result", invoke, details=details)
         if name == "read_section" and "text" in result:

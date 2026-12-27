@@ -26,10 +26,10 @@ end
 if ARGV[2] ~= '' then
     if ARGV[1] == '' then
         redis.call('XADD', KEYS[1], 'MAXLEN', 1, ARGV[2], 'reset', '1',
-                   'summary', ARGV[3], 'reply', ARGV[4])
+                   'summary', ARGV[3], 'reply', ARGV[4], 'tool', ARGV[7], 'tool_state', ARGV[8])
     else
         redis.call('XADD', KEYS[1], ARGV[2], 'reset', '0',
-                   'summary', ARGV[3], 'reply', ARGV[4])
+                   'summary', ARGV[3], 'reply', ARGV[4], 'tool', ARGV[7], 'tool_state', ARGV[8])
     end
 end
 return redis.call('EXPIRE', KEYS[1], ARGV[5])
@@ -63,6 +63,11 @@ class Preview:
     current: tuple[str, str] = ("", "")
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     valid_until: float = 0
+    tool: tuple[str, str] = ("", "")
+
+    def set_tool(self, name: str, state: str) -> None:
+        self.tool = name, state
+        self.changed.set()
 
     def update(self, summary: str, reply: str) -> None:
         value = (summary.replace("\0", "")[:1200], reply.replace("\0", ""))
@@ -88,15 +93,16 @@ class Preview:
         key = stream_key(self.run_id, self.lease)
         seq = length = 0
         tail = ""
-        sent = ("", "")
+        sent = sent_tool = ("", "")
         await self.changed.wait()
         while monotonic() < self.valid_until:
             self.changed.clear()
             summary, reply = self.current
+            tool = self.tool
             if not summary.startswith(sent[0]) or not reply.startswith(sent[1]):
                 tail = ""
             message_id = ""
-            if not tail or sent != self.current:
+            if not tail or sent != self.current or tool != sent_tool:
                 # Reserve even on timeout: the write might already have committed.
                 seq += 1
                 message_id = f"{seq}-0"
@@ -104,7 +110,7 @@ class Preview:
                 async with asyncio.timeout(1):
                     ok = await redis.eval(_WRITE, 1, key, tail, message_id,
                                           summary[len(sent[0]):] if tail else summary,
-                                          reply[len(sent[1]):] if tail else reply, TTL, length)
+                                          reply[len(sent[1]):] if tail else reply, TTL, length, *tool)
                 if not ok:
                     tail = ""
                     continue
@@ -112,6 +118,7 @@ class Preview:
                     length = length + 1 if tail else 1
                     tail = message_id
                 sent = summary, reply
+                sent_tool = tool
             except (RedisError, OSError, TimeoutError) as exc:
                 if tail or seq == 1:
                     log.warning("preview_write_unavailable", run_id=self.run_id, error=type(exc).__name__)

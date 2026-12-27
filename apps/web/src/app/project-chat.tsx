@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Mic, Paperclip, Play, Square, X } from 'lucide-react';
+import { ArrowUp, Check, CircleAlert, LoaderCircle, Mic, Paperclip, Play, Square, X } from 'lucide-react';
 import { Select } from '@/components/ui/select';
 import { API_BASE_URL, authHeaders, jsonFetch } from '@/lib/api';
 import { streamSse, type SseFrame } from '@/lib/sse';
@@ -13,10 +13,11 @@ type SessionEvent = components['schemas']['SessionEvent'];
 export type SessionItem = components['schemas']['SessionItem'];
 type Mode = 'auto' | 'chat' | 'plan' | 'resume';
 type TurnOutput = { summary: string; reply: string };
+type ToolStatus = { tool?: string | null; tool_state?: 'running' | 'completed' | 'failed' | 'indexing' | null };
 type TurnPosition = { lease: string; seq: number; message_id: string };
 type TurnFrame = SseFrame<'turn', Pick<Run, 'state' | 'error'> &
-  Partial<TurnOutput & TurnPosition> & { append?: boolean }>;
-type TurnPreview = TurnOutput & TurnPosition & { id: number };
+  Partial<TurnOutput & TurnPosition> & ToolStatus & { append?: boolean }>;
+type TurnPreview = TurnOutput & TurnPosition & ToolStatus & { id: number };
 type Attachment = { uri: string; bytes: number; name: string };
 const NO_ATTACHMENTS: Attachment[] = [];
 const imageTypes = ['image/png', 'image/jpeg', 'image/webp'];
@@ -46,6 +47,76 @@ const statusLabels: Record<Run['state'], string> = {
   succeeded: '',
   failed: '本轮执行失败。',
 };
+
+const toolLabels = new Map([
+  ['read_resume', '读取简历'],
+  ['read_jd', '读取岗位说明'],
+  ['read_section', '读取项目资料'],
+  ['list_files', '查看文件列表'],
+  ['search_notes', '检索项目资料'],
+  ['semantic_search', '语义检索项目资料'],
+]);
+
+function ToolActivity({ tool, tool_state: state }: ToolStatus) {
+  const label = tool && toolLabels.get(tool);
+  if (!label || !state) return null;
+  if (state === 'indexing') return <p role="status" className="text-sm text-muted">资料索引尚未就绪，本次语义检索未完成</p>;
+  const Icon = state === 'running' ? LoaderCircle : state === 'failed' ? CircleAlert : Check;
+  return <p role="status" className={'flex items-center gap-2 text-sm ' + (state === 'failed' ? 'text-danger' : 'text-muted')}>
+    <Icon aria-hidden size={15} className={state === 'running' ? 'motion-safe:animate-spin' : undefined} />
+    {state === 'running' ? '正在' + label : label + (state === 'failed' ? '失败' : '完成')}
+  </p>;
+}
+
+function advanceText(shown: string, target: string, elapsed: number) {
+  if (!target.startsWith(shown)) shown = '';
+  const remaining = target.length - shown.length;
+  // Show the first phrase immediately. Drain large bursts and background-tab backlog.
+  if (remaining > 160 || elapsed >= 300) return target;
+  const count = shown ? Math.ceil(elapsed * Math.max(0.05, remaining / 180)) : 8;
+  let end = shown.length + count;
+  if (end >= target.length) return target;
+  if (/[\uD800-\uDBFF]/.test(target.charAt(end - 1))) end++;
+  return target.slice(0, end);
+}
+
+// The SSE cursor always tracks the full received text, independent of animation.
+function useSmoothPreview(target?: TurnPreview) {
+  const [visible, setVisible] = useState<TurnPreview>();
+  const last = useRef<TurnPreview | undefined>(undefined);
+  useEffect(() => {
+    if (!target) {
+      last.current = undefined;
+      setVisible(undefined);
+      return;
+    }
+    const output = target;
+    let tick = performance.now();
+    let frame: number;
+    function draw(now: number) {
+      const prev = last.current;
+      const same = prev?.lease === output.lease && prev.id === output.id;
+      const elapsed = Math.max(0, now - tick);
+      const summary = advanceText(same ? prev.summary : '', output.summary, elapsed);
+      const reply = advanceText(same ? prev.reply : '', output.reply, elapsed);
+      if (!same || summary !== prev.summary || reply !== prev.reply) {
+        tick = now;
+        last.current = { ...output, summary, reply };
+        setVisible(last.current);
+      }
+      if (summary !== output.summary || reply !== output.reply) frame = requestAnimationFrame(draw);
+    }
+    draw(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [target]);
+  if (!target) return undefined;
+  const same = visible?.lease === target.lease && visible.id === target.id;
+  return {
+    ...target,
+    summary: same && target.summary.startsWith(visible.summary) ? visible.summary : '',
+    reply: same && target.reply.startsWith(visible.reply) ? visible.reply : '',
+  };
+}
 
 function readImage(file: File): Promise<Attachment> {
   return new Promise((resolve, reject) => {
@@ -182,7 +253,8 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   const state = current?.state;
   const isActive = state === 'queued' || state === 'running';
   const streamRunId = isActive || state === 'pausing' ? runId : undefined;
-  const live = preview?.id === streamRunId ? preview : undefined;
+  const live = useSmoothPreview(preview?.id === streamRunId ? preview : undefined);
+  const showTool = live?.tool && state === 'running' && !action && !connectionError;
   const isPaused = state === 'paused' || state === 'pausing';
   const canResume = isPaused || state === 'interrupted';
   const open = isActive || canResume;
@@ -202,7 +274,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   }, [open, action, onTurnOpen]);
   useEffect(() => {
     if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [view?.messages, pending?.id, live?.summary, live?.reply]);
+  }, [view?.messages, pending?.id, live?.summary, live?.reply, live?.tool, live?.tool_state]);
   useEffect(() => {
     if (!path || action) return;
     const sessionPath = path;
@@ -256,7 +328,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
               break;
             }
             const next = {
-              id: streamRunId, lease, seq, message_id,
+              id: streamRunId, lease, seq, message_id, tool: data.tool, tool_state: data.tool_state,
               summary: (data.append ? base?.summary ?? '' : '') + summary,
               reply: (data.append ? base?.reply ?? '' : '') + reply,
             };
@@ -403,11 +475,12 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
           <MessageImages path={path} runId={pending.id} count={pending.image_count ?? 0} />
           {pending.content && <div>{pending.content}</div>}
         </div>}
-        {live && (live.summary || live.reply) && <div aria-label="教练正在回复" className="w-full leading-7">
+        {live && (showTool || live.summary || live.reply) && <div aria-label="教练正在回复" className="w-full space-y-2 leading-7">
+          {showTool && <ToolActivity tool={live.tool} tool_state={live.tool_state} />}
           {live.summary && <ReasoningSummary text={live.summary} live />}
           {live.reply && <div className="whitespace-pre-wrap break-words">{live.reply}</div>}
         </div>}
-        {visibleStatus && (!live?.reply || action || state !== 'running') &&
+        {visibleStatus && !(showTool && live?.tool_state === 'running') && (!live?.reply || action || state !== 'running') &&
           <p role="status" className="text-sm text-muted">{visibleStatus}</p>}
       </div>
     </div>
