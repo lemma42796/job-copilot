@@ -26,10 +26,9 @@ from typing import Any
 
 import structlog
 
-from jobcopilot_api.infra.db import get_sessionmaker
 from jobcopilot_api.infra.queue import DeadLetter, RabbitMQJobQueue, get_queue
-from jobcopilot_api.models.job import KIND_JD_ANALYSIS, Job
-from jobcopilot_api.services import jd_service, job_service
+from jobcopilot_api.models.job import Job
+from jobcopilot_api.services import job_service
 from jobcopilot_api.settings import settings
 
 logger = structlog.get_logger(__name__)
@@ -41,19 +40,7 @@ Handler = Callable[[Job], EventStream]
 # ---------- handlers ----------
 
 
-def _jd_analysis(job: Job) -> EventStream:
-    payload = dict(job.payload or {})
-    return jd_service.run_analysis_events(
-        get_sessionmaker(),
-        analysis_id=int(payload["analysis_id"]),
-        jd_count=int(payload.get("jd_count") or 0),
-        user_id=job.user_id,
-    )
-
-
-HANDLERS: dict[str, Handler] = {
-    KIND_JD_ANALYSIS: _jd_analysis,
-}
+HANDLERS: dict[str, Handler] = {}
 
 
 # ---------- 执行 ----------

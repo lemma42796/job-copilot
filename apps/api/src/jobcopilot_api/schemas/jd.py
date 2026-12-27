@@ -1,4 +1,4 @@
-"""JD 库 + 一键分析 REST IO schema(M2.5,OpenAPI / Pydantic schemas)。"""
+"""JD 库 REST IO schema(M2.5,OpenAPI / Pydantic schemas)。"""
 
 from __future__ import annotations
 
@@ -56,62 +56,3 @@ class JdListOut(BaseModel):
     items: list[JdListItemOut]
     next_cursor: int | None = None
     has_more: bool = False
-
-
-class JdAnalysisFilter(BaseModel):
-    type: Literal["all", "title", "ids", "recent"]
-    value: str | None = None
-    ids: list[int] | None = None
-    n: int | None = Field(default=None, ge=1, le=200)
-
-
-class JdAnalysisCreateIn(BaseModel):
-    filter: JdAnalysisFilter
-    filter_description: str | None = Field(default=None, max_length=255)
-
-
-class AggregatedRequirement(BaseModel):
-    id: str
-    canonical_text: str
-    category: str
-    frequency: float
-    raw_phrases: list[str]
-    supporting_jd_ids: list[int]
-
-
-class JdAnalysisListItemOut(BaseModel):
-    id: int
-    jd_count: int
-    filter_description: str | None = None
-    status: str
-    requirement_count: int
-    quiz_topic_count: int
-    started_at: datetime
-    completed_at: datetime | None = None
-    failed_at: datetime | None = None
-
-
-class JdAnalysisListOut(BaseModel):
-    items: list[JdAnalysisListItemOut]
-    next_cursor: int | None = None
-    has_more: bool = False
-
-
-class JdAnalysisOut(BaseModel):
-    id: int
-    jd_ids: list[int]
-    jd_count: int
-    filter_description: str | None = None
-    status: str
-    aggregated_requirements: list[AggregatedRequirement] = Field(default_factory=list)
-    learning_path_md: str | None = None
-    quiz_topic_candidates: list[dict[str, Any]] = Field(default_factory=list)
-    note_match_summary: list[dict[str, Any]] = Field(default_factory=list)
-    total_tokens_in: int | None = None
-    total_tokens_out: int | None = None
-    total_cost_cny: Decimal | None = None
-    cache_hit_rate: Decimal | None = None
-    started_at: datetime
-    completed_at: datetime | None = None
-    failed_at: datetime | None = None
-    failure_reason: str | None = None

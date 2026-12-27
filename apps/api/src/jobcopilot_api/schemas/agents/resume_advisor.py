@@ -6,7 +6,16 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from jobcopilot_api.schemas.agents.jd_aggregator import Requirement
+RequirementCategory = Literal["职责", "硬技能", "软技能", "经验", "学历"]
+
+
+class Requirement(BaseModel):
+    id: str  # "req_1"
+    canonical_text: str
+    category: RequirementCategory
+    raw_phrases: list[str]
+    supporting_jd_ids: list[int]
+    frequency: float  # Python 重算 — len(supporting_jd_ids) / len(parsed_jds)
 
 
 class ResumeChunk(BaseModel):

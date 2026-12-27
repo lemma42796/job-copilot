@@ -23,8 +23,10 @@ const terminalStates = new Set(['succeeded', 'failed', 'paused', 'interrupted'])
 
 const help = `用法：node loadtest/project_chat.mjs <up|run|probe|down> [参数]
   up      构建并启动独立 Compose 环境，执行 Alembic 迁移
-          环境变量 PROJECT_CHAT_WORKERS / PROJECT_CHAT_PREFETCH / PROJECT_CHAT_MODEL_CONCURRENCY
-          / PROJECT_CHAT_STUB_CONCURRENCY / PROJECT_CHAT_STUB_LATENCY_S 默认 4 / 100 / 100 / 100 / 2
+          PROJECT_CHAT_WORKERS 默认 4，PROJECT_CHAT_STUB_LATENCY_S 默认 2 秒
+          PROJECT_CHAT_WORKER_CONCURRENCY 默认 200（兼容旧变量 PROJECT_CHAT_PREFETCH）
+          Worker 的模型与 stub 并发默认跟随此值，可用 PROJECT_CHAT_MODEL_CONCURRENCY
+          和 PROJECT_CHAT_STUB_CONCURRENCY 分别覆盖
   run     按固定到达率逐档压测，任一门槛触发即停止
           主机 CPU 或内存压力达到门槛时停止发压和专用 API、Worker
           --seconds 30              每档按固定速率持续发送的秒数

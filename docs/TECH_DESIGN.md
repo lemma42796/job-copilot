@@ -10,3 +10,15 @@
 - [模拟面试评分与复盘](模拟面试评分与复盘.md)
 - [Agent职责与模型调用约束](Agent职责与模型调用约束.md)
 - [模型配额与并发成本估算](模型配额与并发成本估算.md)
+
+## 模型厂商参考资料
+
+- [大模型厂商官方文档索引](reference/大模型厂商官方文档索引.md)
+- [官方工程博客与架构案例](reference/大模型厂商官方文档索引.md#官方工程博客与架构案例)
+
+### 百炼官方文档摘要
+
+- [百炼限流机制](reference/百炼限流机制.md)
+- [百炼限流应对最佳实践](reference/百炼限流应对最佳实践.md)
+- [Qwen3.8-Flash 模型参数](reference/Qwen3.8-Flash模型参数.md)
+- [DashScope 原生 API 参考](reference/dashscope-native-api.md)

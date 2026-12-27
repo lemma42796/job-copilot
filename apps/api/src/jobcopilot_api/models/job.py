@@ -42,8 +42,6 @@ TERMINAL_JOB_STATUSES: frozenset[str] = frozenset(
     {SUCCEEDED, FAILED, INSUFFICIENT_BALANCE, DEADLINE_EXCEEDED}
 )
 
-KIND_JD_ANALYSIS = "jd_analysis"
-
 
 class Job(Base, IDMixin):
     __tablename__ = "jobs"

@@ -11,12 +11,16 @@ from jobcopilot_api.infra.logging import setup_logging
 from jobcopilot_api.infra.llm import close_quota
 from jobcopilot_api.infra.project_live_preview import close as close_live_preview
 from jobcopilot_api.infra.queue import close_queue
+from jobcopilot_api.settings import settings
 from jobcopilot_api.workers import job_worker, project_chat, project_index
 
 logger = structlog.get_logger(__name__)
 
 
 async def _amain() -> None:
+    # 只在 Worker 入口继承任务并发，API 保留独立默认值。
+    if "llm_max_concurrency" not in settings.model_fields_set:
+        settings.llm_max_concurrency = settings.job_worker_concurrency
     setup_logging()
     stop = asyncio.Event()
 
@@ -27,7 +31,11 @@ async def _amain() -> None:
         except NotImplementedError:  # pragma: no cover - 非 POSIX
             pass
 
-    logger.info("worker_process_starting")
+    logger.info(
+        "worker_process_starting",
+        job_worker_concurrency=settings.job_worker_concurrency,
+        llm_max_concurrency=settings.llm_max_concurrency,
+    )
     tasks = [
         asyncio.create_task(job_worker.run_forever(stop), name="job_worker"),
         asyncio.create_task(project_index.run_forever(stop), name="project_index"),
