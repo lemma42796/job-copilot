@@ -7,11 +7,9 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from uuid import uuid4
 
-from redis.asyncio import Redis
-from redis.asyncio.retry import Retry
-from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 
+from jobcopilot_api.infra.redis_client import redis_client
 from jobcopilot_api.settings import settings
 
 log = logging.getLogger(__name__)
@@ -55,31 +53,9 @@ return math.ceil(wait)
 """
 
 
-@dataclass
-class LocalBucket:
-    last: float
-    balance: float = 0
-    next_send: float = 0
-
-    def reserve(self, amount: int, capacity: float, gap: float) -> float:
-        now = time.monotonic()
-        rate = capacity / 60
-        self.balance = min(capacity, self.balance + (now - self.last) * rate)
-        self.last = now
-        wait = max(0.0, self.next_send - now, (amount - self.balance) / rate)
-        if not wait:
-            self.balance -= amount
-            self.next_send = now + gap
-        return wait
-
-
 class Quota:
     def __init__(self) -> None:
-        self.redis = Redis.from_url(
-            settings.llm_redis_url, socket_timeout=0.3, socket_connect_timeout=0.3,
-            retry=Retry(NoBackoff(), 0),
-        )
-        self.local: dict[str, LocalBucket] = {}
+        self.redis = redis_client(settings.llm_redis_url, timeout=0.3)
         self.retry_at = 0.0
 
     async def run(self, key: str, ticket: str, op: str, amount: int) -> float:
@@ -99,26 +75,21 @@ class Quota:
         while True:
             if gate is not None:
                 await stack.enter_async_context(gate)
-            local = None
-            wait = 0.0
-            if time.monotonic() >= self.retry_at:
+            wait = self.retry_at - time.monotonic()
+            if wait <= 0:
                 try:
                     wait = await self.run(key, ticket, "reserve", amount)
-                except (RedisError, OSError):
+                except (RedisError, OSError) as exc:
                     if not self.retry_at:
-                        log.warning("Model quota Redis unavailable, using local limits")
-                    self.retry_at = time.monotonic() + 2
+                        log.warning("Model admission paused: Redis %s", type(exc).__name__)
+                    wait = 1.0
+                    self.retry_at = time.monotonic() + wait
                 else:
                     if self.retry_at:
                         log.info("Model quota Redis recovered")
                         self.retry_at = 0
-                        self.local.clear()
-            if self.retry_at:
-                local = self.local.setdefault(key, LocalBucket(time.monotonic()))
-                share = settings.llm_fallback_ratio / settings.llm_max_processes
-                wait = local.reserve(amount, settings.llm_tpm * share, 60 / settings.llm_rpm / share)
-            if not wait:
-                return Reservation(self, key, ticket, amount, local)
+                    if not wait:
+                        return Reservation(self, key, ticket, amount)
             # Release the process slot while waiting for the next global send time.
             await stack.aclose()
             await asyncio.sleep(min(wait, 2.0))
@@ -130,7 +101,6 @@ class Reservation:
     key: str
     ticket: str
     reserved: int
-    local: LocalBucket | None
     output_bytes: int = 0
     actual: int | None = None
     settled: bool = False
@@ -141,9 +111,6 @@ class Reservation:
         self.settled = True
         delta = (self.actual - self.reserved if self.actual is not None
                  else math.ceil(self.output_bytes / 3))
-        if self.local is not None:
-            self.local.balance -= delta
-            return
         for attempt in range(3):
             try:
                 await self.quota.run(self.key, self.ticket, "settle", delta)

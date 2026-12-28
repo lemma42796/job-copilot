@@ -1,8 +1,8 @@
-# 与仓库 Compose 合用，仅启动 postgres、rabbitmq、redis、nginx、api 和 worker。
+# 与仓库 Compose 合用，仅启动 postgres、rabbitmq、Redis 哨兵环境、nginx、api 和 worker。
 x-project-chat-env: &project-chat-env
   JOBCOPILOT_ENV: test
-  JOBCOPILOT_PROJECT_REDIS_URL: redis://redis:6379/0
-  JOBCOPILOT_LLM_REDIS_URL: redis://redis:6379/0
+  JOBCOPILOT_PROJECT_REDIS_URL: sentinel://sentinel-1:26379,sentinel-2:26379,sentinel-3:26379/jobcopilot
+  JOBCOPILOT_LLM_REDIS_URL: sentinel://sentinel-1:26379,sentinel-2:26379,sentinel-3:26379/jobcopilot
   JOBCOPILOT_LLM_PROVIDER: stub
   JOBCOPILOT_STUB_PROJECT_CHAT_LOADTEST: "true"
   JOBCOPILOT_LLM_CACHE_ENABLED: "false"

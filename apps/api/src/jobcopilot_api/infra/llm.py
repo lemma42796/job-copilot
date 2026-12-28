@@ -11,6 +11,7 @@ The default `CallLogger` is `DBCallLogger`, which writes every call to the
 from __future__ import annotations
 
 from jobcopilot_api.infra.db import get_sessionmaker
+from jobcopilot_api.infra.redis_client import close_redis
 from jobcopilot_api.llm.admission import get_llm_admission_gate
 from jobcopilot_api.llm.cache_store import CacheStore, NoopCacheStore, PostgresCacheStore
 from jobcopilot_api.llm.client import BaseLLMClient, CallLogger, LLMClient, Provider
@@ -26,7 +27,7 @@ _quota: Quota | None = None
 async def close_quota() -> None:
     global _quota
     if _quota is not None:
-        await _quota.redis.aclose()
+        await close_redis(_quota.redis)
         _quota = None
         reset_client()
 

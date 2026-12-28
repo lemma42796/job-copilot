@@ -5,10 +5,9 @@ from time import monotonic
 
 import structlog
 from redis.asyncio import Redis
-from redis.asyncio.retry import Retry
-from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 
+from jobcopilot_api.infra.redis_client import close_redis, redis_client
 from jobcopilot_api.settings import settings
 
 log = structlog.get_logger(__name__)
@@ -40,15 +39,14 @@ def client() -> Redis | None:
     global _client
     url = settings.project_redis_url.strip() or settings.llm_redis_url.strip()
     if url and _client is None:
-        _client = Redis.from_url(url, decode_responses=True, socket_connect_timeout=0.5,
-                                 socket_timeout=1.5, retry=Retry(NoBackoff(), 0))
+        _client = redis_client(url, timeout=1.5, decode=True)
     return _client
 
 
 async def close() -> None:
     global _client
     if _client is not None:
-        await _client.aclose()
+        await close_redis(_client)
         _client = None
 
 

@@ -60,8 +60,6 @@ class Settings(BaseSettings):
     llm_rpm: int = Field(default=600, ge=1)
     llm_warmup_seconds: float = Field(default=30, ge=0)
     llm_wait_seconds: float = Field(default=90, gt=0)
-    llm_fallback_ratio: float = Field(default=0.8, gt=0, le=1)
-    llm_max_processes: int = Field(default=8, ge=1)
     llm_max_concurrency: int = Field(default=32, ge=1)
 
     # Query embedding cache 专用守门。评测脚本默认打开 cache-only,避免重复
