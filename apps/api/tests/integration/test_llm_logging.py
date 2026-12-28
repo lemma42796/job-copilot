@@ -82,7 +82,10 @@ async def engine(_container: str) -> AsyncIterator[AsyncEngine]:
 async def _truncate_llm_calls(engine: AsyncEngine) -> AsyncIterator[None]:
     yield
     async with engine.begin() as conn:
-        await conn.execute(sa.text("TRUNCATE TABLE llm_calls RESTART IDENTITY CASCADE"))
+        # 重置调用 ID 时同步清除扣费流水，避免下一用例复用已有扣费记录的 ID。
+        await conn.execute(
+            sa.text("TRUNCATE TABLE balance_transactions, llm_calls RESTART IDENTITY CASCADE")
+        )
 
 
 @pytest.fixture
@@ -227,7 +230,9 @@ async def _do_business_work_then_rollback(
 ) -> None:
     async with sessionmaker_() as biz, biz.begin():
         await biz.execute(
-            sa.text("INSERT INTO users (email, locale) VALUES (:email, 'zh-CN')"),
+            sa.text(
+                "INSERT INTO users (email, locale, password_hash) VALUES (:email, 'zh-CN', 'test')"
+            ),
             {"email": sentinel_email},
         )
         await client.complete(
