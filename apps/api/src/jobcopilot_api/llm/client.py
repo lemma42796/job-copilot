@@ -85,6 +85,7 @@ class ProviderRequest:
     # 调用方 feature 名(query_rewriter / quiz_generator / ...)。生产
     # provider 不看它;StubProvider 靠它分发预构响应(P8 压测)。
     feature: str = ""
+    billing: dict[str, Any] | None = None
     messages: list[ChatMessage] | None = None
     # 思考力度档位,thinking_mode=False 时忽略。见 tiers.TierConfig。
     reasoning_effort: str | None = None
@@ -97,6 +98,7 @@ class ProviderResponse:
     tokens_out: int
     cached_tokens: int
     cache_creation_input_tokens: int = 0
+    provider_id: str | None = None
 
 
 class Provider(Protocol):
@@ -363,6 +365,7 @@ class BaseLLMClient:
         self,
         *,
         provider: Provider,
+        meter_requests: bool = False,
         quota: Quota | None = None,
         logger: CallLogger | None = None,
         cache_store: CacheStore | None = None,
@@ -379,6 +382,7 @@ class BaseLLMClient:
             )
         self._quota = quota
         self._provider = provider
+        self._meter_requests = meter_requests
         self._logger: CallLogger = logger if logger is not None else NoopCallLogger()
         self._cache_store: CacheStore = (
             cache_store if cache_store is not None else NoopCacheStore()
@@ -424,6 +428,10 @@ class BaseLLMClient:
                 thinking_mode=thinking_mode,
                 reasoning_effort=reasoning_effort if thinking_mode else None,
             )
+        billing: dict[str, Any] | None = None
+        if self._meter_requests and user_id is not None:
+            billing = dict(user_id=user_id, tier=tier.value, trace_id=trace_id, related_entity=related_entity,
+                           related_id=related_id, prompt_version_id=prompt_version_id)
         effective_timeout = timeout_s if timeout_s is not None else cfg.default_timeout_s
         effective_max_tokens = max_tokens if max_tokens is not None else cfg.default_max_tokens
         started = monotonic()
@@ -469,9 +477,9 @@ class BaseLLMClient:
                 cached_resp is None
                 and can_cache
                 and reasoning_effort is None
-                and feature != "project_coach"
+                and feature != "project_chat"
             ):
-                # 项目教练的回复包含版本相关的写入指令，只能复用完全相同的上下文。
+                # 项目对话的回复包含版本相关的写入指令，只能复用完全相同的上下文。
                 # 思考档位也只由精确缓存键区分。
                 # P6:精确 key 未命中时再试语义近似命中(默认关闭)。
                 # 只在同一 user_id 的历史缓存里找,跨用户复用会泄露笔记内容。
@@ -495,12 +503,11 @@ class BaseLLMClient:
                     cached = True
 
             if not cached:
-                # P1:调用前检查余额。成本后验,不做预授权 —— 只要余额还是
-                # 正的就放行,调用返回后按实际成本扣。余额耗尽即拒绝。
-                await self._assert_can_spend(user_id)
+                if billing is None:
+                    await self._assert_can_spend(user_id)
                 resp = await self._call_with_admission(
                     ProviderRequest(
-                        model=cfg.model,
+                        billing=billing, model=cfg.model,
                         system=system,
                         user=first_user,
                         response_format=response_format,
@@ -524,7 +531,7 @@ class BaseLLMClient:
                         acc.schema_attempt = 1
                         retry_resp = await self._call_with_admission(
                             ProviderRequest(
-                                model=cfg.model,
+                                billing=billing, model=cfg.model,
                                 system=system,
                                 user=(
                                     _retry_prompt(user, response_schema, acc.content)
@@ -578,7 +585,8 @@ class BaseLLMClient:
                 error_code=error_code,
                 cached=False,
             )
-            await self._logger.log(result)
+            if billing is None:
+                await self._logger.log(result)
             logger.warning(
                 "llm_call_completed",
                 feature=feature,
@@ -612,7 +620,8 @@ class BaseLLMClient:
             error_code=None,
             cached=cached,
         )
-        await self._logger.log(result)
+        if billing is None or cached:
+            await self._logger.log(result)
         logger.info(
             "llm_call_completed",
             feature=feature,
@@ -691,6 +700,29 @@ class BaseLLMClient:
             # Outside tenacity: exhausting the queue budget must not start a new wait.
             raise LLMTimeoutError("模型请求等待额度超时") from exc
 
+    async def _dispatch(self, request: ProviderRequest, *, on_token: OnTokenCallback | None) -> ProviderResponse:
+        if request.billing is None:
+            return await self._provider.complete(request, on_token=on_token)
+
+        from jobcopilot_api.llm.pricing import price_table
+        from jobcopilot_api.llm.providers.dashscope import chat_completion_options
+        from jobcopilot_api.models.llm_call import LlmCall
+        from jobcopilot_api.services.model_billing import metered
+
+        # 保守估计输入，含消息包装和图片。最终以供应商返回的用量为准。
+        payload = request.messages or [request.system, request.user]
+        size = len(json.dumps(payload, ensure_ascii=False).encode()) + 32 * len(payload)
+        rates = price_table()[request.model]
+        options = chat_completion_options(model=request.model, thinking_mode=request.thinking_mode,
+            reasoning_effort=request.reasoning_effort, max_tokens=request.max_tokens, temperature=request.temperature)
+        output_limit = options.get("max_completion_tokens", request.max_tokens)
+        estimate = (size * max(rates.in_, rates.cache_creation_in) + output_limit * rates.out) / 1_000_000
+        call = LlmCall(**request.billing, model=request.model, feature=request.feature,
+                       thinking_mode=request.thinking_mode, billing_channel="generation")
+        return await metered(call, estimate, lambda: self._provider.complete(request, on_token=on_token),
+            lambda r: cost_for(model=request.model, tokens_in=r.tokens_in, tokens_out=r.tokens_out,
+                               cached_tokens=r.cached_tokens, cache_creation_input_tokens=r.cache_creation_input_tokens))
+
     async def _send_once(
         self, request: ProviderRequest, on_token: OnTokenCallback | None
     ) -> ProviderResponse:
@@ -698,7 +730,7 @@ class BaseLLMClient:
             if self._quota is None:
                 if self._concurrency_gate_factory:
                     await stack.enter_async_context(self._concurrency_gate_factory())
-                return await self._provider.complete(request, on_token=on_token)
+                return await self._dispatch(request, on_token=on_token)
 
             messages = request.messages if request.messages is not None else [
                 {"role": "system", "content": request.system},
@@ -720,7 +752,7 @@ class BaseLLMClient:
                     await on_token(piece)
 
             try:
-                response = await self._provider.complete(
+                response = await self._dispatch(
                     request, on_token=track if on_token is not None else None
                 )
                 if response.tokens_in:

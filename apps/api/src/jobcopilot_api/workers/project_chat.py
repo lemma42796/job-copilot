@@ -12,7 +12,7 @@ from jobcopilot_api.infra.project_text_pool import ProjectTextPool
 from jobcopilot_api.infra.prompts import load_prompt_versions
 from jobcopilot_api.infra.queue import RabbitMQJobQueue
 from jobcopilot_api.llm.errors import LLMAuthError, LLMSchemaInvalidError
-from jobcopilot_api.services import project_coach, project_interview
+from jobcopilot_api.services import project_agent, project_interview
 from jobcopilot_api.services.project_sessions import TurnInput, add_event, rows
 from jobcopilot_api.services.project_turn import RunStopped, TurnRun
 from jobcopilot_api.settings import settings
@@ -27,10 +27,10 @@ async def dispatch(queue: RabbitMQJobQueue, stop: asyncio.Event) -> None:
     while not stop.is_set():
         async with get_sessionmaker()() as db, db.begin():
             expired = await rows(db, """WITH expired AS (
-                SELECT id FROM coach_turn_runs WHERE lease_until <= now()
+                SELECT id FROM project_turn_runs WHERE lease_until <= now()
                 ORDER BY lease_until LIMIT 32 FOR UPDATE SKIP LOCKED
             )
-            UPDATE coach_turn_runs r
+            UPDATE project_turn_runs r
             SET state=CASE WHEN r.state='pausing' THEN 'paused' ELSE 'interrupted' END,
                 error=CASE WHEN r.state='pausing' THEN NULL ELSE '执行进程中断，可以恢复本轮' END,
                 lease_key=NULL,lease_until=NULL
@@ -40,11 +40,11 @@ async def dispatch(queue: RabbitMQJobQueue, stop: asyncio.Event) -> None:
                                 {"reason": "worker_lease_expired"}, run_id=row["id"])
 
         async with get_sessionmaker()() as db, db.begin():
-            run_id = await db.scalar(text("""SELECT id FROM coach_turn_runs
+            run_id = await db.scalar(text("""SELECT id FROM project_turn_runs
                 WHERE state='queued' AND NOT published ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"""))
             if run_id is not None:
                 await queue.publish(run_id)
-                await db.execute(text("UPDATE coach_turn_runs SET published=true WHERE id=:id"), {"id": run_id})
+                await db.execute(text("UPDATE project_turn_runs SET published=true WHERE id=:id"), {"id": run_id})
         if run_id is None:
             await asyncio.sleep(settings.job_poll_interval_s)
 
@@ -55,30 +55,30 @@ async def heartbeat(run: TurnRun) -> None:
         try:
             async with get_sessionmaker()() as db, db.begin():
                 started = monotonic()
-                renewed = await db.scalar(text(f"""UPDATE coach_turn_runs SET lease_until=now()+{LEASE_TIME}
+                renewed = await db.scalar(text(f"""UPDATE project_turn_runs SET lease_until=now()+{LEASE_TIME}
                     WHERE id=:id AND lease_key=:lease AND lease_until>now() RETURNING id"""), run.lease_params)
             if renewed is None:
                 run.preview.valid_until = 0
                 return
             run.preview.valid_until = started + LEASE_SECONDS
         except Exception:
-            log.exception("coach_heartbeat_failed", run_id=run.id)
+            log.exception("project_heartbeat_failed", run_id=run.id)
 
 
 async def handle(run_id, prompts, text_pool: ProjectTextPool) -> None:
     lease = uuid4()
     async with get_sessionmaker()() as db, db.begin():
         started = monotonic()
-        claimed = await rows(db, f"""UPDATE coach_turn_runs r
+        claimed = await rows(db, f"""UPDATE project_turn_runs r
             SET state='running',preview=NULL,lease_key=:lease,lease_until=now()+{LEASE_TIME}
-            FROM coach_sessions s JOIN coach_projects p ON p.id=s.project_id
+            FROM project_sessions s JOIN projects p ON p.id=s.project_id
             WHERE r.id=:id AND r.session_id=s.id AND r.state='queued'
             RETURNING r.session_id,r.turn_id,r.payload,s.project_id,p.user_id""", id=run_id, lease=lease)
         if not claimed:
             return
         row = claimed[0]
         run = TurnRun(run_id, row["session_id"], row["project_id"], row["user_id"], row["turn_id"], lease,
-                      prompts[("coach_session_summary", "v1.0.0")])
+                      prompts[("project_session_summary", "v1.0.0")])
         await add_event(db, run.session_id, "running", {}, run_id=run.id)
 
     run.preview.valid_until = started + LEASE_SECONDS
@@ -91,12 +91,12 @@ async def handle(run_id, prompts, text_pool: ProjectTextPool) -> None:
             payload = TurnInput.model_validate(row["payload"])
             if payload.mode == "auto":
                 payload = await project_interview.resolve_mode(db, run, payload,
-                                                               prompts[("project_coach", "v1.2.1")])
+                                                               prompts[("project_chat", "v1.2.1")])
             if payload.mode in ("start", "answer", "finish"):
-                messages = await project_interview.conduct(db, run, payload, prompts[("project_coach", "v1.2.2")])
+                messages = await project_interview.conduct(db, run, payload, prompts[("project_chat", "v1.2.2")])
             else:
-                messages = await project_coach.coach(db, run, payload.content, payload.mode,
-                    prompts[("project_coach", "v1.6.1")], reasoning_effort=payload.reasoning_effort,
+                messages = await project_agent.respond(db, run, payload.content, payload.mode,
+                    prompts[("project_chat", "v1.6.1")], reasoning_effort=payload.reasoning_effort,
                     images=payload.images, text_pool=text_pool)
             # 回复、项目记忆和回合终态在同一事务中提交。
             assistant = messages[-1]
@@ -108,7 +108,7 @@ async def handle(run_id, prompts, text_pool: ProjectTextPool) -> None:
     except RunStopped:
         pass
     except Exception as exc:
-        log.exception("coach_turn_failed", run_id=run.id)
+        log.exception("project_turn_failed", run_id=run.id)
         await record_failure(run, exc)
     finally:
         pulse.cancel()

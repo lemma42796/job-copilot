@@ -1,4 +1,4 @@
-"""SessionEvent ORM — M2.1 InterviewCoachAgent event log.
+"""SessionEvent ORM — M2.1 InterviewAgent event log.
 
 Append-only events keep the raw multi-turn interview flow recoverable and
 auditable. Current state lives on quiz_sessions.agent_state and

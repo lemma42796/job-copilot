@@ -54,7 +54,7 @@ MEMORY_NAMES = {"AGENTS.md", PROGRESS_NAME, *PLAN_TEMPLATES}
 
 async def owned_project(project_id: int, user_id: CurrentUserId, session: Session) -> int:
     found = await session.scalar(text(
-        "SELECT id FROM coach_projects WHERE id=:id AND user_id=:owner"
+        "SELECT id FROM projects WHERE id=:id AND user_id=:owner"
     ), {"id": project_id, "owner": user_id})
     if found is None:
         raise HTTPException(404, "找不到项目")
@@ -68,18 +68,18 @@ Project = Annotated[int, Depends(owned_project)]
 async def list_projects(session: Session, user_id: CurrentUserId):
     return await rows(session, f"""SELECT p.id,p.name,coalesce((
         SELECT jsonb_agg(jsonb_build_object('id',s.id,'title',s.title) ORDER BY activity.id DESC)
-        FROM coach_sessions s {project_sessions.SESSION_ACTIVITY} WHERE s.project_id=p.id
+        FROM project_sessions s {project_sessions.SESSION_ACTIVITY} WHERE s.project_id=p.id
     ), '[]'::jsonb) AS sessions
-    FROM coach_projects p WHERE p.user_id=:owner ORDER BY p.id DESC""", owner=user_id)
+    FROM projects p WHERE p.user_id=:owner ORDER BY p.id DESC""", owner=user_id)
 
 
 @router.post("", status_code=201, response_model=ProjectItem)
 async def create_project(payload: ProjectInput, session: Session, user_id: CurrentUserId):
     project_id = await session.scalar(text(
-        "INSERT INTO coach_projects(user_id, name) VALUES (:owner, :name) RETURNING id"
+        "INSERT INTO projects(user_id, name) VALUES (:owner, :name) RETURNING id"
     ), {"owner": user_id, "name": payload.name})
     await session.execute(text("""
-        INSERT INTO coach_documents(project_id,name,content,coach_memory)
+        INSERT INTO project_documents(project_id,name,content,agent_writable)
         VALUES (:project,'AGENTS.md',:content,true)
     """), {"project": project_id, "content": PROJECT_GUIDE_V2})
     await project_sessions.create_session(session, project_id, default=True)
@@ -90,7 +90,7 @@ async def create_project(payload: ProjectInput, session: Session, user_id: Curre
 @router.get("/{project_id}/documents")
 async def documents(project: Project, session: Session):
     rows = await session.execute(text(
-        "SELECT id, name FROM coach_documents WHERE project_id=:project ORDER BY id"
+        "SELECT id, name FROM project_documents WHERE project_id=:project ORDER BY id"
     ), {"project": project})
     return rows.mappings().all()
 
@@ -102,7 +102,7 @@ async def document_data(doc_id: int, project: int, session: AsyncSession, *, inc
             CASE WHEN t.state IS NULL THEN 'unindexed'
                  WHEN t.state='ready' AND NOT t.whole_document THEN 'partial'
                  ELSE t.state END AS index_state
-        FROM coach_documents d LEFT JOIN coach_index_tasks t
+        FROM project_documents d LEFT JOIN project_index_tasks t
             ON t.document_id=d.id AND t.version=d.version
         WHERE d.project_id=:project AND d.id=:id
     """), {"project": project, "id": doc_id})).mappings().one_or_none()
@@ -120,9 +120,9 @@ async def read_document(doc_id: int, project: Project, session: Session):
 async def create_document(payload: DocumentInput, project: Project, session: Session):
     if payload.name in MEMORY_NAMES:
         raise HTTPException(409, "该文件名用于项目记忆，请换个文件名上传")
-    await session.execute(text("UPDATE coach_projects SET revision=revision+1 WHERE id=:p"), {"p": project})
+    await session.execute(text("UPDATE projects SET revision=revision+1 WHERE id=:p"), {"p": project})
     row = (await session.execute(text("""
-        INSERT INTO coach_documents(project_id, name, content) VALUES (:project, :name, :content)
+        INSERT INTO project_documents(project_id, name, content) VALUES (:project, :name, :content)
         ON CONFLICT (project_id, name) DO NOTHING RETURNING id, name
     """), {"project": project, **payload.model_dump()})).mappings().one_or_none()
     if row is None:
@@ -149,9 +149,9 @@ async def import_note(note_id: int, payload: ProjectNoteName, project: Project,
 
 @router.put("/{project_id}/documents/{doc_id}")
 async def edit_document(doc_id: int, payload: EditInput, project: Project, session: Session):
-    await session.execute(text("UPDATE coach_projects SET revision=revision+1 WHERE id=:p"), {"p": project})
+    await session.execute(text("UPDATE projects SET revision=revision+1 WHERE id=:p"), {"p": project})
     version = await session.scalar(text("""
-        UPDATE coach_documents SET content=:content, version=version+1
+        UPDATE project_documents SET content=:content, version=version+1
         WHERE project_id=:project AND id=:id AND version=:version RETURNING version
     """), {"project": project, "id": doc_id, **payload.model_dump()})
     if version is None:
@@ -185,7 +185,7 @@ async def add_message(payload: MessageInput, project: Project, session: Session)
     if await project_sessions.latest_run(session, session_id, open_only=True):
         raise HTTPException(409, "当前会话还有未完成的回复")
     message_id = await session.scalar(text(
-        "INSERT INTO coach_messages(project_id,session_id,content) VALUES (:project,:session,:content) RETURNING id"
+        "INSERT INTO project_messages(project_id,session_id,content) VALUES (:project,:session,:content) RETURNING id"
     ), {"project": project, "session": session_id, "content": payload.content})
     await project_sessions.add_event(session, session_id, "user_message", {"content": payload.content})
     await session.commit()
@@ -194,7 +194,7 @@ async def add_message(payload: MessageInput, project: Project, session: Session)
 
 @router.get("/{project_id}/sessions", response_model=list[SessionItem])
 async def list_sessions(project: Project, session: Session):
-    return await rows(session, f"""SELECT s.id,s.title FROM coach_sessions s
+    return await rows(session, f"""SELECT s.id,s.title FROM project_sessions s
         {project_sessions.SESSION_ACTIVITY} WHERE s.project_id=:p ORDER BY activity.id DESC""", p=project)
 
 
@@ -236,8 +236,8 @@ async def stream_turn(
 ) -> EventSourceResponse:
     sessionmaker = get_sessionmaker()
     async with sessionmaker() as db:
-        found = await db.scalar(text("""SELECT r.id FROM coach_turn_runs r
-            JOIN coach_sessions s ON s.id=r.session_id JOIN coach_projects p ON p.id=s.project_id
+        found = await db.scalar(text("""SELECT r.id FROM project_turn_runs r
+            JOIN project_sessions s ON s.id=r.session_id JOIN projects p ON p.id=s.project_id
             WHERE r.id=:run AND s.id=:session AND p.id=:project AND p.user_id=:owner"""),
             dict(run=run_id, session=session_id, project=project_id, owner=user_id))
     if found is None:
@@ -250,7 +250,7 @@ async def get_turn_image(project: Project, session_id: int, run_id: int,
                          image_index: int, session: Session) -> str:
     await project_sessions.require_session(session, project, session_id)
     image = await session.scalar(text("""SELECT payload->'images'->>CAST(:image_index AS integer)
-        FROM coach_turn_runs WHERE id=:run AND session_id=:session"""),
+        FROM project_turn_runs WHERE id=:run AND session_id=:session"""),
         {"image_index": image_index, "run": run_id, "session": session_id}) if 0 <= image_index < 3 else None
     if image is None:
         raise HTTPException(404, "找不到图片")
@@ -270,7 +270,7 @@ async def control_turn(project: Project, session_id: int, run_id: int,
 async def session_log(project: Project, session_id: int, session: Session,
                       before: int | None = Query(default=None, ge=1), limit: int = Query(default=25, ge=1, le=50)):
     await project_sessions.require_session(session, project, session_id)
-    return await rows(session, """SELECT id,run_id,kind,data,created_at FROM coach_session_events
+    return await rows(session, """SELECT id,run_id,kind,data,created_at FROM project_session_events
         WHERE session_id=:id AND (CAST(:before AS bigint) IS NULL OR id<:before)
         ORDER BY id DESC LIMIT :limit""", id=session_id, before=before, limit=limit)
 
@@ -322,7 +322,7 @@ async def edit_job_description(job_id: int, payload: JobDescriptionEdit, project
         {"u": user_id, "id": job_id, **payload.model_dump()})
     if saved is None:
         raise HTTPException(409, "岗位说明已更新或移除，请重新打开")
-    await session.execute(text("""UPDATE coach_projects SET revision=revision+1
+    await session.execute(text("""UPDATE projects SET revision=revision+1
         WHERE user_id=:u AND targets @> CAST(:target AS jsonb)"""),
         {"u": user_id, "target": json.dumps([{"jd_id": job_id}])})
     await session.commit()
@@ -333,9 +333,9 @@ async def edit_job_description(job_id: int, payload: JobDescriptionEdit, project
 async def project_sources(project: Project, session: Session, user_id: CurrentUserId):
     state = (await rows(session, """
         SELECT resume_id,targets,revision,EXISTS (
-            SELECT 1 FROM coach_documents WHERE project_id=:p AND NOT coach_memory
+            SELECT 1 FROM project_documents WHERE project_id=:p AND NOT agent_writable
                 AND content ~ '[^[:space:]]'
-        ) AS has_notes FROM coach_projects WHERE id=:p
+        ) AS has_notes FROM projects WHERE id=:p
     """, p=project))[0]
     for key, table in [("jobs", "jds"), ("resumes", "resumes")]:
         state[key] = await rows(session,
@@ -359,11 +359,11 @@ async def select_sources(payload: SourcesInput, project: Project, session: Sessi
         "SELECT id FROM resumes WHERE id=:id AND user_id=:u AND deleted_at IS NULL"
     ), {"id": payload.resume_id, "u": user_id}):
         raise HTTPException(404, "找不到简历")
-    revision = await session.scalar(text("SELECT revision FROM coach_projects WHERE id=:p FOR NO KEY UPDATE"),
+    revision = await session.scalar(text("SELECT revision FROM projects WHERE id=:p FOR NO KEY UPDATE"),
                                     {"p": project})
     if payload.revision is not None and payload.revision != revision:
         raise HTTPException(409, "项目资料已更新，请确认当前选择再保存")
-    changed = await session.scalar(text("""UPDATE coach_projects SET resume_id=:resume,
+    changed = await session.scalar(text("""UPDATE projects SET resume_id=:resume,
         targets=CAST(:targets AS jsonb), revision=revision+1 WHERE id=:p
         AND (resume_id IS DISTINCT FROM :resume OR targets IS DISTINCT FROM CAST(:targets AS jsonb))
         RETURNING revision"""), {"p": project, "resume": payload.resume_id,
@@ -414,15 +414,16 @@ async def update_resume(resume_id: int, payload: ResumeInput, project: Project,
     if saved is None:
         raise HTTPException(409, "简历已更新，请重新打开")
     await session.execute(text("""
-        UPDATE coach_projects SET revision=revision+1 WHERE user_id=:u AND resume_id=:id
+        UPDATE projects SET revision=revision+1 WHERE user_id=:u AND resume_id=:id
     """), {"u": user_id, "id": resume_id})
     await session.commit()
     return {"id": saved, "title": payload.title}
 
 
 @router.post("/{project_id}/turns")
-async def coach_turn(request: Request, user_id: CurrentUserId,
-                      payload: TurnInput, project: Project, session: Session):
+async def legacy_project_turn(
+    request: Request, user_id: CurrentUserId, payload: TurnInput, project: Project, session: Session,
+):
     """兼容原项目对话接口，新界面通过会话接口提交并查询进度。"""
     session_id = await project_sessions.get_default(session, project)
     prior = await project_sessions.saved_turn(session, session_id, payload.turn_id)
@@ -435,7 +436,7 @@ async def coach_turn(request: Request, user_id: CurrentUserId,
     await session.commit()
     while run["state"] in ("queued", "running", "pausing"):
         await asyncio.sleep(0.5)
-        run = (await rows(session, """SELECT id,state,error FROM coach_turn_runs
+        run = (await rows(session, """SELECT id,state,error FROM project_turn_runs
             WHERE id=:id AND session_id=:session""", id=run["id"], session=session_id))[0]
         await session.commit()
     if run["state"] == "succeeded":

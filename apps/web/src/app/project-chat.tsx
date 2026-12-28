@@ -23,7 +23,7 @@ const NO_ATTACHMENTS: Attachment[] = [];
 const imageTypes = ['image/png', 'image/jpeg', 'image/webp'];
 const megabyte = 1024 * 1024;
 
-const coachActions = [
+const chatActions = [
   { label: '简历分析', mode: 'resume', content: '请结合当前目标岗位分析我的简历。' },
   { label: '备考咨询', mode: 'chat', content: '请结合我的岗位、简历和笔记，告诉我备考时应该优先关注哪些问题。' },
   { label: '制定复习计划', mode: 'plan', content: '请根据当前岗位、简历和项目笔记，制定或更新复习计划。' },
@@ -490,7 +490,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
       {sourcesReady && !interview && !open && <div className="mb-3 space-y-2">
         <p className="text-sm text-muted">简历、岗位说明和笔记已准备好。想先做什么？</p>
         <div className="flex flex-wrap gap-2">
-          {coachActions.map(item => <button key={item.mode} type="button"
+          {chatActions.map(item => <button key={item.mode} type="button"
             className="rounded-lg border border-border px-3 py-2 text-sm disabled:opacity-50"
             disabled={Boolean(action) || !ready || readingImages} onClick={() => void send(item.content, item.mode)}>
             {item.label}

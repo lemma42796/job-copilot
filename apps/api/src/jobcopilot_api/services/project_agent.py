@@ -21,7 +21,7 @@ from jobcopilot_api.services.project_sessions import rows, saved_turn
 from jobcopilot_api.services.project_turn import TurnRun, VisibleOutput
 
 
-CoachMode = Literal["chat", "plan", "resume"]
+ChatMode = Literal["chat", "plan", "resume"]
 TOOL_ATTEMPT_LIMIT = 2
 
 
@@ -71,20 +71,21 @@ def apply_edits(edits, mode, versions, originals, writable, templates):
     return updated
 
 
-async def coach(db: AsyncSession, run: TurnRun, message: str,
-                mode: CoachMode, prompt: LoadedPrompt, *,
-                reasoning_effort: ReasoningEffort | None = None, images: list[str] | None = None,
-                text_pool: ProjectTextPool | None = None):
+async def respond(
+    db: AsyncSession, run: TurnRun, message: str, mode: ChatMode, prompt: LoadedPrompt, *,
+    reasoning_effort: ReasoningEffort | None = None, images: list[str] | None = None,
+    text_pool: ProjectTextPool | None = None,
+):
     project, owner = run.project_id, run.owner
-    state = (await rows(db, """SELECT name, revision, targets, resume_id FROM coach_projects
+    state = (await rows(db, """SELECT name, revision, targets, resume_id FROM projects
         WHERE id=:p AND user_id=:u""", p=project, u=owner))[0]
     await run.check_revision(db, state["revision"])
     if mode == "plan" and not state["targets"]:
         raise HTTPException(422, "请先选择目标岗位")
-    documents = await rows(db, "SELECT d.name,d.version,d.coach_memory " + project_search.OWNED_DOCUMENTS
+    documents = await rows(db, "SELECT d.name,d.version,d.agent_writable " + project_search.OWNED_DOCUMENTS
                            + " ORDER BY d.id", project=project, owner=owner)
     versions = {d["name"]: d["version"] for d in documents}
-    writable = {d["name"] for d in documents if d["coach_memory"]}
+    writable = {d["name"] for d in documents if d["agent_writable"]}
     templates = {}
     if mode == "plan":
         if any(name in versions and name not in writable for name in PLAN_TEMPLATES):
@@ -269,12 +270,12 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
 
     await run.ready(db, hold=True)
     if decision.save_jobs:
-        current_revision = await db.scalar(text("""SELECT revision FROM coach_projects
+        current_revision = await db.scalar(text("""SELECT revision FROM projects
             WHERE id=:p AND user_id=:u FOR NO KEY UPDATE"""), {"p": project, "u": owner})
         if current_revision != state["revision"]:
             raise HTTPException(409, "项目资料已更新，请重新发送")
     if updated:
-        revision = await db.scalar(text("""UPDATE coach_projects SET revision=revision+1
+        revision = await db.scalar(text("""UPDATE projects SET revision=revision+1
             WHERE id=:p AND user_id=:u AND revision=:rev RETURNING revision"""),
             {"p": project, "u": owner, "rev": state["revision"]})
         if revision is None:
@@ -282,11 +283,11 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
     for name, content in updated.items():
         args = {"p": project, "name": name, "content": content}
         if name in versions:
-            sql = """UPDATE coach_documents SET content=:content, version=version+1
+            sql = """UPDATE project_documents SET content=:content, version=version+1
                 WHERE project_id=:p AND name=:name AND version=:version RETURNING id"""
             args["version"] = versions[name]
         else:
-            sql = """INSERT INTO coach_documents(project_id,name,content,coach_memory)
+            sql = """INSERT INTO project_documents(project_id,name,content,agent_writable)
                 VALUES (:p,:name,:content,true) ON CONFLICT DO NOTHING RETURNING id"""
         if await db.scalar(text(sql), args) is None:
             raise HTTPException(409, "项目记忆已更新，请重新发送")
@@ -295,7 +296,7 @@ async def coach(db: AsyncSession, run: TurnRun, message: str,
         await attach_jobs(db, project, owner, decision.save_jobs,
                                  source="image_upload" if images else "text_paste", reuse=True)
     for role, content in [("user", message), ("assistant", reply)]:
-        await db.execute(text("""INSERT INTO coach_messages(project_id,session_id,turn_id,role,content)
+        await db.execute(text("""INSERT INTO project_messages(project_id,session_id,turn_id,role,content)
             VALUES (:p,:session,:token,:role,:content)"""),
             {"p": project, "session": run.session_id, "token": run.token, "role": role, "content": content})
     return await saved_turn(db, run.session_id, run.token)

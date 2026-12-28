@@ -121,7 +121,7 @@ class Settings(BaseSettings):
 
     # ---------- P7 过载保护 ----------
 
-    # 待执行 job 超过水位 → 提交接口直接 503 + Retry-After。
+    # 项目对话排队、运行和暂停中任务合计达到水位 → 提交接口直接 503 + Retry-After。
     queue_high_watermark: int = Field(default=500, ge=1)
     queue_retry_after_seconds: int = Field(default=30, ge=1)
 

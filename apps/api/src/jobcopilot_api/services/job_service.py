@@ -82,20 +82,16 @@ class JobSnapshot:
 
 
 async def assert_queue_has_room(session: AsyncSession) -> None:
-    """P7:队列水位闸门。超阈值直接 503,不入队。"""
-    pending = int(
-        (
-            await session.execute(
-                sa.select(sa.func.count(Job.id)).where(
-                    Job.status.in_((QUEUED, RUNNING))
-                )
-            )
-        ).scalar_one()
-    )
-    if pending >= settings.queue_high_watermark:
-        raise QueueOverloadedError(
-            f"待执行任务 {pending} 已达水位 {settings.queue_high_watermark}"
-        )
+    """同一事务内串行检查和写入，避免多个 API 同时占用最后一个名额。"""
+    await session.execute(sa.text("SELECT pg_advisory_xact_lock(7123, 1)"))
+    active = await session.scalar(sa.text("""
+        SELECT count(*) FROM (
+            SELECT 1 FROM project_turn_runs
+            WHERE state IN ('queued', 'running', 'pausing') LIMIT :limit
+        ) AS active_runs
+    """), {"limit": settings.queue_high_watermark})
+    if active >= settings.queue_high_watermark:
+        raise QueueOverloadedError(f"项目对话任务数已达上限 {settings.queue_high_watermark}")
 
 
 async def enqueue(

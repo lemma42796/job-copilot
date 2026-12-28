@@ -1,4 +1,4 @@
-"""Extract the text used by the resume coach from a local file upload."""
+"""Extract the text used by the resume assistant from a local file upload."""
 from io import BytesIO
 from pathlib import PurePath
 from xml.etree import ElementTree

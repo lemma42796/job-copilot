@@ -10,8 +10,7 @@
   `llm_call_id` 关联到具体调用,让"按用户 / 按功能"两个维度的成本归因
   与改造前一致。
 
-透支:成本只有调用返回后才知道,`balance_cny` 允许短暂为负,上界是
-"该用户同时在飞的调用数 × 单次调用成本"。余额 <= 0 时闸门拒绝新调用。
+余额包含已冻结金额，实际可用额度为 balance_cny - frozen_cny。
 """
 
 from __future__ import annotations
@@ -38,6 +37,7 @@ class UserBalance(Base):
     balance_cny: Mapped[Decimal] = mapped_column(
         Numeric(14, 6), nullable=False, server_default="0"
     )
+    frozen_cny: Mapped[Decimal] = mapped_column(Numeric(14, 6), server_default="0")
     total_topup_cny: Mapped[Decimal] = mapped_column(
         Numeric(14, 6), nullable=False, server_default="0"
     )

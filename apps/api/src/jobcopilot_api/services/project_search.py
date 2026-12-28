@@ -18,7 +18,7 @@ Heading = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Keyword = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 KeywordGroup = Annotated[list[Keyword], Field(min_length=1, max_length=8)]
 
-OWNED_DOCUMENTS = """FROM coach_documents d JOIN coach_projects p ON p.id=d.project_id
+OWNED_DOCUMENTS = """FROM project_documents d JOIN projects p ON p.id=d.project_id
     WHERE d.project_id=:project AND p.user_id=:owner"""
 _HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*)")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)")
@@ -118,7 +118,7 @@ def excerpt(content: str, req: ReadSection) -> dict:
 
 
 async def check_owner(db: AsyncSession, project: int, owner: int) -> None:
-    found = await db.scalar(text("SELECT id FROM coach_projects WHERE id=:project AND user_id=:owner"),
+    found = await db.scalar(text("SELECT id FROM projects WHERE id=:project AND user_id=:owner"),
                             {"project": project, "owner": owner})
     if found is None:
         raise HTTPException(404, "找不到项目")
@@ -129,13 +129,13 @@ async def list_files(db: AsyncSession, project: int, owner: int, req: ListFiles,
     # 在同一个查询中检查版本，避免列出本轮版本快照之外的文件。
     result = await db.execute(text("""
         SELECT p.revision, ARRAY(
-            SELECT d.name FROM coach_documents d WHERE d.project_id=p.id
+            SELECT d.name FROM project_documents d WHERE d.project_id=p.id
                 AND (CAST(:name_contains AS text) IS NULL
                      OR strpos(lower(d.name), lower(:name_contains)) > 0)
                 AND (CAST(:after_name AS text) IS NULL OR d.name > :after_name)
             ORDER BY d.name LIMIT :limit
         ) AS names
-        FROM coach_projects p WHERE p.id=:project AND p.user_id=:owner
+        FROM projects p WHERE p.id=:project AND p.user_id=:owner
     """), {"project": project, "owner": owner, "name_contains": req.name_contains,
            "after_name": req.after, "limit": req.limit + 1})
     page = result.mappings().one_or_none()

@@ -183,6 +183,7 @@ class DashscopeProvider(Provider):
         if usage is None:  # pragma: no cover - DashScope always returns usage
             return ProviderResponse(
                 content=content,
+                provider_id=getattr(resp, "id", None),
                 tokens_in=0,
                 tokens_out=0,
                 cached_tokens=0,
@@ -190,6 +191,7 @@ class DashscopeProvider(Provider):
             )
         return ProviderResponse(
             content=content,
+            provider_id=getattr(resp, "id", None),
             tokens_in=int(usage.prompt_tokens),
             tokens_out=int(usage.completion_tokens),
             cached_tokens=_read_cached_tokens(usage),
@@ -215,10 +217,12 @@ class DashscopeProvider(Provider):
         tokens_out = 0
         cached_tokens = 0
         cache_creation_input_tokens = 0
+        provider_id = None
         try:
             stream = await self._client.chat.completions.create(**stream_kwargs)
             try:
                 async for chunk in stream:
+                    provider_id = provider_id or getattr(chunk, "id", None)
                     if chunk.usage is not None:
                         tokens_in = int(chunk.usage.prompt_tokens)
                         tokens_out = int(chunk.usage.completion_tokens)
@@ -255,6 +259,7 @@ class DashscopeProvider(Provider):
 
         return ProviderResponse(
             content="".join(content_parts),
+            provider_id=provider_id,
             tokens_in=tokens_in,
             tokens_out=tokens_out,
             cached_tokens=cached_tokens,

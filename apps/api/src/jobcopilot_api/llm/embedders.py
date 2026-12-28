@@ -80,6 +80,7 @@ class EmbeddingResult:
     tokens_in: int  # `usage.total_tokens`(embedding 无 completion_tokens)
     model: str
     cost_cny: Decimal
+    provider_id: str | None = None
 
 
 # ---------- Protocol ----------
@@ -237,6 +238,7 @@ class DashscopeEmbedder:
         self._client = client or build_async_openai_client(
             api_key=api_key,
             base_url=base_url,
+            max_retries=0,
         )
         self._model = model
         self._dim = dimensions
@@ -252,7 +254,7 @@ class DashscopeEmbedder:
     def dimensions(self) -> int:
         return self._dim
 
-    async def embed(self, texts: list[str]) -> EmbeddingResult:
+    async def embed(self, texts: list[str], *, user_id: int | None = None) -> EmbeddingResult:
         if len(texts) > EMBED_BATCH_LIMIT:
             raise ValueError(f"batch size {len(texts)} > {EMBED_BATCH_LIMIT}; chunk 上游应预切")
         if not texts:
@@ -268,7 +270,16 @@ class DashscopeEmbedder:
             reraise=True,
         ):
             with attempt:
-                result = await self._call(texts)
+                if user_id is None:
+                    result = await self._call(texts)
+                else:
+                    from jobcopilot_api.models.llm_call import LlmCall
+                    from jobcopilot_api.services.model_billing import metered
+
+                    estimate = embed_cost_for(model=self.model, tokens_in=sum(len(t.encode()) + 8 for t in texts))
+                    call = LlmCall(user_id=user_id, model=self.model, tier="none", feature="embedding",
+                                   billing_channel="embedding", metadata_json={"batch_size": len(texts)})
+                    result = await metered(call, estimate, lambda: self._call(texts), lambda r: r.cost_cny)
         assert result is not None  # tenacity reraise=True 保证执行到这里 result 已赋值
         return result
 
@@ -328,4 +339,5 @@ class DashscopeEmbedder:
             tokens_in=tokens_in,
             model=self._model,
             cost_cny=cost,
+            provider_id=getattr(resp, "id", None) or getattr(resp, "_request_id", None),
         )

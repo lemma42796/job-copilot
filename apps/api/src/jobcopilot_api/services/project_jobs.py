@@ -18,7 +18,7 @@ class JobDescription(BaseModel):
 
 async def attach_jobs(db, project: int, owner: int, jobs: list[JobDescription], *,
                       source: Literal["text_paste", "image_upload"] = "text_paste", reuse: bool = False):
-    targets = await db.scalar(text("""SELECT targets FROM coach_projects
+    targets = await db.scalar(text("""SELECT targets FROM projects
         WHERE id=:p AND user_id=:u FOR NO KEY UPDATE"""), {"p": project, "u": owner})
     if targets is None:
         raise HTTPException(404, "找不到项目")
@@ -40,7 +40,7 @@ async def attach_jobs(db, project: int, owner: int, jobs: list[JobDescription], 
         attached.add(item["id"])
         added.append({"jd_id": item["id"], "priority": False, "interview_date": None})
     if added:
-        await db.execute(text("""UPDATE coach_projects SET revision=revision+1,
+        await db.execute(text("""UPDATE projects SET revision=revision+1,
             targets=targets || CAST(:targets AS jsonb) WHERE id=:p"""),
             {"p": project, "targets": json.dumps(added)})
     return list(saved.values())

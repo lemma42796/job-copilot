@@ -271,3 +271,152 @@ async def test_business_rollback_does_not_drop_cost_log(
     assert await _user_count_by_email(engine, sentinel_email) == 0
     # but llm_calls survived because DBCallLogger committed on its own session:
     assert await _llm_call_count(engine) == 1
+
+
+@pytest.fixture
+async def funded_user(sessionmaker_, monkeypatch):
+    from uuid import uuid4
+    from jobcopilot_api.services import model_billing
+
+    monkeypatch.setattr(model_billing, "get_sessionmaker", lambda: sessionmaker_)
+    async with sessionmaker_.begin() as db:
+        owner = await db.scalar(sa.text("""
+            INSERT INTO users(email,password_hash) VALUES (:email,'test') RETURNING id
+        """), {"email": f"{uuid4()}@example.org"})
+        await db.execute(sa.text("INSERT INTO user_balances(user_id,balance_cny) VALUES (:u,1)"), {"u": owner})
+    yield owner
+    async with sessionmaker_.begin() as db:
+        await db.execute(sa.text("DELETE FROM users WHERE id=:u"), {"u": owner})
+
+
+@pytest.mark.integration
+async def test_reserve_and_settle_concurrently(funded_user, sessionmaker_):
+    import asyncio
+    from decimal import Decimal
+    from jobcopilot_api.models.llm_call import LlmCall
+    from jobcopilot_api.services import model_billing as billing
+    from jobcopilot_api.services.billing_service import InsufficientBalanceError, get_balance
+
+    async def reserve():
+        call = LlmCall(user_id=funded_user, model="test", feature="test", tier="cheap",
+                       billing_channel="generation")
+        return await billing.reserve(call, Decimal("0.8"))
+
+    results = await asyncio.gather(reserve(), reserve(), return_exceptions=True)
+    assert sum(isinstance(r, InsufficientBalanceError) for r in results) == 1
+    call_id, = [r for r in results if isinstance(r, int)]
+    async with sessionmaker_.begin() as db:
+        account = await get_balance(db, funded_user)
+        assert (account.balance_cny, account.frozen_cny) == (Decimal("0.2"), Decimal("0.8"))
+        # 模拟用量已落库，进程在结算前退出。
+        await db.execute(sa.text("UPDATE llm_calls SET cost_cny=0.5,billing_status='pending' WHERE id=:id"),
+                         {"id": call_id})
+    assert sum(await asyncio.gather(*(billing.settle(call_id) for _ in range(8)))) == 1
+    async with sessionmaker_.begin() as db:
+        account = await get_balance(db, funded_user)
+        assert (account.balance_cny, account.frozen_cny, account.total_spent_cny) == (Decimal("0.5"), 0, Decimal("0.5"))
+        assert await db.scalar(sa.text("SELECT count(*) FROM balance_transactions WHERE user_id=:u"),
+                               {"u": funded_user}) == 1
+
+
+@pytest.mark.integration
+async def test_timeout_requires_reconciliation(funded_user, sessionmaker_):
+    from decimal import Decimal
+    from jobcopilot_api.services.model_billing import reconcile
+
+    dummy = DummyProvider()
+    dummy.queue_error(LLMTimeoutError("timeout"))
+    client = BaseLLMClient(provider=dummy, meter_requests=True, retry_attempts=1)
+    with pytest.raises(LLMTimeoutError):
+        await client.complete(feature="test", tier=Tier.CHEAP, user="hello", user_id=funded_user)
+    async with sessionmaker_.begin() as db:
+        call_id = await db.scalar(sa.text("SELECT id FROM llm_calls WHERE billing_status='review' AND user_id=:u"),
+                                  {"u": funded_user})
+        assert call_id is not None
+    assert await reconcile(call_id, Decimal(0), "confirmed unbilled")
+    assert not await reconcile(call_id, Decimal("0.2"), "duplicate")
+    async with sessionmaker_.begin() as db:
+        assert (await db.execute(sa.text("SELECT balance_cny,frozen_cny FROM user_balances WHERE user_id=:u"),
+                                 {"u": funded_user})).one() == (1, 0)
+
+
+@pytest.mark.integration
+async def test_project_queue_last_slot(funded_user, sessionmaker_, monkeypatch):
+    import asyncio
+    from uuid import uuid4
+    from jobcopilot_api.services.job_service import QueueOverloadedError
+    from jobcopilot_api.services.project_sessions import TurnInput, queue_turn
+    from jobcopilot_api.settings import settings
+
+    monkeypatch.setattr(settings, "queue_high_watermark", 1)
+    async with sessionmaker_.begin() as db:
+        project = await db.scalar(sa.text("INSERT INTO projects(user_id,name) VALUES (:u,'test') RETURNING id"),
+                                  {"u": funded_user})
+        sessions = (await db.scalars(sa.text("""
+            INSERT INTO project_sessions(project_id,title) VALUES (:p,'a'),(:p,'b') RETURNING id
+        """), {"p": project})).all()
+
+    async def submit(session_id, token):
+        async with sessionmaker_.begin() as db:
+            return await queue_turn(db, project, session_id, TurnInput(content="test", turn_id=token))
+
+    args = [(sid, uuid4()) for sid in sessions]
+    results = await asyncio.gather(*(submit(*pair) for pair in args), return_exceptions=True)
+    rejected, = [i for i, row in enumerate(results) if isinstance(row, QueueOverloadedError)]
+    assert results[rejected].status_code == 503
+    winner = 1 - rejected
+    assert (await submit(*args[winner]))["id"] == results[winner]["id"]
+
+
+@pytest.mark.integration
+async def test_schema_retry_bills_each_send_once(funded_user, sessionmaker_):
+    dummy = DummyProvider()
+    dummy.queue(content="invalid", tokens_in=100, tokens_out=30)
+    dummy.queue(content='{"title":"ok"}', tokens_in=150, tokens_out=20)
+    client = BaseLLMClient(provider=dummy, meter_requests=True, logger=DBCallLogger(sessionmaker_))
+    await client.complete(feature="test", tier=Tier.CHEAP, user="hello",
+                          user_id=funded_user, response_schema=_Schema)
+    async with sessionmaker_.begin() as db:
+        rows = (await db.execute(sa.text("""
+            SELECT c.billing_status, c.cost_cny, t.amount_cny FROM llm_calls c
+            LEFT JOIN balance_transactions t ON t.llm_call_id=c.id
+            WHERE c.user_id=:u ORDER BY c.id
+        """), {"u": funded_user})).all()
+        assert len(rows) == 2
+        assert all(state == "charged" and cost == -amount > 0 for state, cost, amount in rows)
+        balance, frozen = (await db.execute(sa.text(
+            "SELECT balance_cny,frozen_cny FROM user_balances WHERE user_id=:u"
+        ), {"u": funded_user})).one()
+        assert balance == 1 - sum(row.cost_cny for row in rows)
+        assert frozen == 0
+
+
+@pytest.mark.integration
+async def test_shortfall_preserves_other_hold_until_topup(funded_user, sessionmaker_):
+    from decimal import Decimal
+    from jobcopilot_api.models.llm_call import LlmCall
+    from jobcopilot_api.services import model_billing as billing
+    from jobcopilot_api.services.billing_service import get_balance, topup
+
+    def request():
+        return LlmCall(user_id=funded_user, model="test", feature="test", tier="cheap",
+                       billing_channel="generation")
+
+    first = await billing.reserve(request(), Decimal("0.4"))
+    other = await billing.reserve(request(), Decimal("0.6"))
+    await billing.record_result(first, Decimal("0.5"), success=True)
+    async with sessionmaker_.begin() as db:
+        account = await get_balance(db, funded_user)
+        assert (account.balance_cny, account.frozen_cny, account.total_spent_cny) == (0, 1, 0)
+        assert await db.scalar(sa.text("SELECT billing_status FROM llm_calls WHERE id=:id"),
+                               {"id": first}) == "pending"
+        await topup(db, user_id=funded_user, amount_cny="0.1")
+    assert await billing.settle(first)
+    assert not await billing.settle(first)
+    async with sessionmaker_.begin() as db:
+        account = await get_balance(db, funded_user)
+        assert (account.balance_cny, account.frozen_cny) == (0, Decimal("0.6"))
+    await billing.record_result(other, Decimal(0), success=False)
+    async with sessionmaker_.begin() as db:
+        account = await get_balance(db, funded_user)
+        assert (account.balance_cny, account.frozen_cny, account.total_spent_cny) == (Decimal("0.6"), 0, Decimal("0.5"))

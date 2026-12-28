@@ -1,27 +1,6 @@
-"""`DBCallLogger` — persists `LLMResult` to `llm_calls` and charges balance.
-
-ADR-0004 D4 in code form:
-
-- Uses an **independent** `AsyncSession` from a sessionmaker that is *not*
-  the one a request handler is currently using. That way a business-level
-  `session.rollback()` cannot take the cost log down with it.
-- Synchronous w.r.t. `LLMClient.complete` — the `await` here completes
-  before the response returns to the agent. (We considered fire-and-forget
-  via `asyncio.create_task`, but FastAPI cancels pending tasks when the
-  request ends, which would silently drop logs — see ADR-0004 §修正 Q4.)
-- Total fault tolerance: any exception from the DB layer is swallowed and
-  logged at WARNING. The cost log is best-effort; we never want a logging
-  failure to break a successful LLM call.
-
-P1:落账后按 `cost_cny` 实扣用户余额,流水关联到刚写入的 `llm_calls.id`。
-缓存命中的调用 `cost_cny` 为 0,不产生扣费 — 用户天然受益于缓存。
-本类是**文本生成**这条链路的记账点;rerank 与 embedding 各自在
-`services/reranker.py` / `llm/embedders.py` 里走同一套 `record_usage`。
-"""
+"""缓存命中与无用户归属的模型调用日志。付费请求由 model_billing 按次记录。"""
 
 from __future__ import annotations
-
-from decimal import Decimal
 
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -44,15 +23,11 @@ class DBCallLogger:
         return get_sessionmaker()
 
     async def log(self, result: LLMResult) -> None:
-        from jobcopilot_api.services import billing_service
-
-        llm_call_id: int | None = None
         try:
             async with self._get_sessionmaker()() as session:
                 record = _to_record(result)
                 session.add(record)
                 await session.commit()
-                llm_call_id = record.id
         except Exception as exc:
             log.warning(
                 "llm_call_log_failed",
@@ -61,14 +36,6 @@ class DBCallLogger:
                 model=result.model,
                 error=str(exc),
             )
-
-        await billing_service.charge(
-            user_id=result.user_id,
-            cost_cny=Decimal(result.cost_cny),
-            channel=billing_service.CHANNEL_GENERATION,
-            feature=result.feature,
-            llm_call_id=llm_call_id,
-        )
 
 
 def _to_record(result: LLMResult) -> LlmCall:

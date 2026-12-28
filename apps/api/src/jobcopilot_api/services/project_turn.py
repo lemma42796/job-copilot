@@ -46,7 +46,7 @@ class TurnRun:
         self.preview = Preview(self.id, str(self.lease))
 
     async def _lock_state(self, db):
-        state = await db.scalar(text("""SELECT state FROM coach_turn_runs
+        state = await db.scalar(text("""SELECT state FROM project_turn_runs
             WHERE id=:id AND lease_key=:lease AND lease_until>now() FOR UPDATE"""), self.lease_params)
         if state not in ("running", "pausing"):
             await db.rollback()
@@ -67,7 +67,7 @@ class TurnRun:
             await db.commit()
 
     async def end(self, db, state, error=None):
-        await db.execute(text("""UPDATE coach_turn_runs
+        await db.execute(text("""UPDATE project_turn_runs
             SET state=:state, error=:error, lease_key=NULL, lease_until=NULL,
                 preview=CAST(:preview AS jsonb)
             WHERE id=:id AND lease_key=:lease"""), {
@@ -142,12 +142,12 @@ class TurnRun:
             if preview_field is not None:
                 options.update(on_token=stream_preview, on_stream_reset=reset_preview)
             result = await get_llm_client().complete(
-                feature="project_coach", tier=tier, user_id=self.owner, related_id=self.project_id,
-                related_entity="coach_project", trace_id=self.token.hex, system=system, user=user,
+                feature="project_chat", tier=tier, user_id=self.owner, related_id=self.project_id,
+                related_entity="project", trace_id=self.token.hex, system=system, user=user,
                 temperature=temperature, response_schema=schema, reasoning_effort=reasoning_effort,
                 prompt_version_id=prompt_version_id, max_tokens=max_tokens, **options)
             if not isinstance(result.parsed, schema):
-                raise HTTPException(502, "教练回复格式异常，请重新发送")
+                raise HTTPException(502, "模型回复格式异常，请重新发送")
             return {"output": result.parsed.model_dump(mode="json"), "model": result.model,
                     "tokens_in": result.tokens_in, "tokens_out": result.tokens_out,
                     "cost_cny": str(result.cost_cny), "trace_id": self.token.hex}
@@ -160,7 +160,7 @@ class TurnRun:
         return output
 
     async def load_steps(self, db):
-        saved = await rows(db, """SELECT step_key,data->'result' AS result FROM coach_session_events
+        saved = await rows(db, """SELECT step_key,data->'result' AS result FROM project_session_events
             WHERE run_id=:id AND step_key IS NOT NULL AND kind<>'user_control'""", id=self.id)
         self.steps = {row["step_key"]: row["result"] for row in saved}
 

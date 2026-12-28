@@ -1,18 +1,4 @@
-"""余额账本与扣费(P1)。
-
-三条计费链路(文本生成 / rerank / embedding)全部经过本模块:
-
-- 调用前 `assert_can_spend(user_id)` 检查余额 > 0,不足直接抛
-  `InsufficientBalanceError`。
-- 调用后 `charge(...)` 按实际 `cost_cny` 原子扣减并写一条流水。
-
-成本后验:token 用量只有调用返回后才知道,不做预授权。允许的透支上界
-是"该用户同时在飞的调用数 × 单次调用成本",不做任务级预检查,也不回滚
-已经产生的业务结果。
-
-扣费写的是**独立 session**(`get_sessionmaker()`),与业务事务解耦 —
-业务侧回滚不能把已发生的上游成本一起抹掉。
-"""
+"""余额包含冻结金额，接口返回可用余额。模型请求由 model_billing 结算。"""
 
 from __future__ import annotations
 
@@ -20,7 +6,6 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 import sqlalchemy as sa
-import structlog
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,8 +18,6 @@ from jobcopilot_api.models.balance import (
     BalanceTransaction,
     UserBalance,
 )
-
-log = structlog.get_logger(__name__)
 
 CHANNEL_GENERATION = "generation"
 CHANNEL_RERANK = "rerank"
@@ -67,6 +50,7 @@ class BalanceSnapshot:
     balance_cny: Decimal
     total_topup_cny: Decimal
     total_spent_cny: Decimal
+    frozen_cny: Decimal = ZERO
 
 
 # ---------- 读 ----------
@@ -91,7 +75,8 @@ async def get_balance(session: AsyncSession, user_id: int) -> BalanceSnapshot:
         return BalanceSnapshot(user_id, ZERO, ZERO, ZERO)
     return BalanceSnapshot(
         user_id=user_id,
-        balance_cny=Decimal(row.balance_cny),
+        balance_cny=row.balance_cny - row.frozen_cny,
+        frozen_cny=row.frozen_cny,
         total_topup_cny=Decimal(row.total_topup_cny),
         total_spent_cny=Decimal(row.total_spent_cny),
     )
@@ -180,56 +165,6 @@ async def adjust(
     return await get_balance(session, user_id)
 
 
-async def charge(
-    *,
-    user_id: int | None,
-    cost_cny: Decimal,
-    channel: str,
-    feature: str | None = None,
-    llm_call_id: int | None = None,
-    job_id: int | None = None,
-) -> None:
-    """按实际成本扣费。独立 session,失败只记 WARNING 不阻断业务。
-
-    零成本(缓存命中 / 未知模型)不写流水 — 用户天然受益于缓存。
-    """
-    if user_id is None or cost_cny is None or Decimal(cost_cny) <= ZERO:
-        return
-    amount = Decimal(cost_cny)
-    try:
-        async with get_sessionmaker()() as session:
-            await ensure_balance_row(session, user_id)
-            after = await _apply_delta(
-                session,
-                user_id=user_id,
-                delta=-amount,
-                topup_delta=ZERO,
-                spent_delta=amount,
-            )
-            session.add(
-                BalanceTransaction(
-                    user_id=user_id,
-                    kind=CHARGE,
-                    amount_cny=-amount,
-                    balance_after_cny=after,
-                    feature=feature,
-                    channel=channel,
-                    llm_call_id=llm_call_id,
-                    job_id=job_id,
-                )
-            )
-            await session.commit()
-    except Exception as exc:  # 计费失败不能把成功的业务调用带崩
-        log.warning(
-            "balance_charge_failed",
-            user_id=user_id,
-            channel=channel,
-            feature=feature,
-            cost_cny=str(amount),
-            error=str(exc),
-        )
-
-
 async def _apply_delta(
     session: AsyncSession,
     *,
@@ -242,6 +177,7 @@ async def _apply_delta(
     result = await session.execute(
         sa.update(UserBalance)
         .where(UserBalance.user_id == user_id)
+        .where(sa.or_(delta >= ZERO, UserBalance.balance_cny + delta >= UserBalance.frozen_cny))
         .values(
             balance_cny=UserBalance.balance_cny + delta,
             total_topup_cny=UserBalance.total_topup_cny + topup_delta,
@@ -251,7 +187,9 @@ async def _apply_delta(
         .returning(UserBalance.balance_cny)
     )
     row = result.scalar_one_or_none()
-    return Decimal(row) if row is not None else ZERO
+    if row is None:
+        raise InsufficientBalanceError()
+    return Decimal(row)
 
 
 async def list_transactions(

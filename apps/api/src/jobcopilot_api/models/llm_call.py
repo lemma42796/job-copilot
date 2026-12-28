@@ -37,6 +37,9 @@ class LlmCall(Base, IDMixin):
     tokens_out: Mapped[int] = mapped_column(Integer, nullable=False)
 
     cost_cny: Mapped[Decimal] = mapped_column(Numeric(10, 6), nullable=False)
+    billing_status: Mapped[str | None] = mapped_column(String)
+    billing_channel: Mapped[str | None] = mapped_column(String)
+    reserved_cny: Mapped[Decimal] = mapped_column(Numeric(14, 6), server_default="0")
     latency_ms: Mapped[int] = mapped_column(Integer, nullable=False)
 
     success: Mapped[bool] = mapped_column(Boolean, nullable=False)

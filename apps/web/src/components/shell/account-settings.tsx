@@ -7,7 +7,7 @@ import { getBalance, getCurrentUser } from '@/lib/api';
 import { clearSession, getStoredSession, subscribe } from '@/lib/auth';
 import { cn } from '@/lib/utils';
 
-type Account = { email: string | null; balance?: string | null };
+type Account = { email: string | null; balance?: string | null; frozen?: string };
 
 function AccountDetails() {
   const [account, setAccount] = useState<Account | null>();
@@ -30,6 +30,7 @@ function AccountDetails() {
       if (signal.aborted) return;
       setAccount({
         email: user.status === 'fulfilled' ? user.value.email : session.email,
+        frozen: balance.status === 'fulfilled' ? balance.value.frozen_cny : undefined,
         balance: balance.status === 'fulfilled' ? balance.value.balance_cny : null,
       });
     }
@@ -56,9 +57,15 @@ function AccountDetails() {
           <dd className="mt-1 wrap-anywhere">{account.email ?? '已登录'}</dd>
         </div>
         <div className="flex items-center justify-between gap-2">
-          <dt className="text-muted">余额</dt>
+          <dt className="text-muted">可用余额</dt>
           <dd className="tabular-nums">{balanceText}</dd>
         </div>
+        {Number(account.frozen) > 0 && (
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-muted">冻结金额</dt>
+            <dd className="tabular-nums">¥{account.frozen}</dd>
+          </div>
+        )}
       </dl>
       <button
         type="button"

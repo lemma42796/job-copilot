@@ -88,6 +88,7 @@ export type CurrentUser = {
 export type BalanceResponse = {
   user_id: number;
   balance_cny: string;
+  frozen_cny: string;
   total_topup_cny: string;
   total_spent_cny: string;
 };

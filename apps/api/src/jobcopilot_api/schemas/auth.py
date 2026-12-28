@@ -37,6 +37,7 @@ class UserOut(BaseModel):
 class BalanceOut(BaseModel):
     user_id: int
     balance_cny: Decimal
+    frozen_cny: Decimal
     total_topup_cny: Decimal
     total_spent_cny: Decimal
 

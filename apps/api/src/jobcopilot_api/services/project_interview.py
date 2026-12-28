@@ -16,9 +16,9 @@ class Intent(BaseModel):
 
 
 async def resolve_mode(db, run: TurnRun, payload, prompt):
-    recent = await rows(db, """SELECT role, content FROM coach_messages WHERE session_id=:s
+    recent = await rows(db, """SELECT role, content FROM project_messages WHERE session_id=:s
         ORDER BY id DESC LIMIT 4""", s=run.session_id)
-    latest = await rows(db, """SELECT id, interview_id, interview_action FROM coach_messages
+    latest = await rows(db, """SELECT id, interview_id, interview_action FROM project_messages
         WHERE session_id=:s AND interview_id IS NOT NULL ORDER BY id DESC LIMIT 1""", s=run.session_id)
     active = latest[0] if latest and latest[0]["interview_action"] != "finish" else None
     if (active["id"] if active else None) != payload.reply_to:
@@ -56,10 +56,10 @@ class Report(VisibleOutput):
 
 async def conduct(db, run: TurnRun, payload, prompt):
     project, owner = run.project_id, run.owner
-    state = (await rows(db, """SELECT name, revision, targets FROM coach_projects
+    state = (await rows(db, """SELECT name, revision, targets FROM projects
         WHERE id=:p AND user_id=:u""", p=project, u=owner))[0]
     await run.check_revision(db, state["revision"])
-    latest = await rows(db, """SELECT id, interview_id, interview_action FROM coach_messages
+    latest = await rows(db, """SELECT id, interview_id, interview_action FROM project_messages
         WHERE session_id=:s AND interview_id IS NOT NULL ORDER BY id DESC LIMIT 1""", s=run.session_id)
     active = latest and latest[0]["interview_action"] != "finish"
     action = payload.mode
@@ -73,14 +73,14 @@ async def conduct(db, run: TurnRun, payload, prompt):
         session_id = payload.interview_id
     answers = []
     if action == "finish":
-        answers = [m["content"] for m in await rows(db, """SELECT content FROM coach_messages
+        answers = [m["content"] for m in await rows(db, """SELECT content FROM project_messages
             WHERE session_id=:s AND interview_id=:sid AND role='user' AND interview_action='answer'
             ORDER BY id""", s=run.session_id, sid=session_id)]
     review = None
     if action == "finish" and not answers:
         reply = "本场尚未作答，已结束面试。"
     else:
-        requirements = await db.scalar(text("""SELECT content FROM coach_documents
+        requirements = await db.scalar(text("""SELECT content FROM project_documents
             WHERE project_id=:p AND name='岗位要求.md'"""), {"p": project})
         targets = {t["jd_id"]: t for t in state["targets"]}
         jobs = await rows(db, """SELECT id,title,raw_text FROM jds WHERE user_id=:u
@@ -105,21 +105,21 @@ async def conduct(db, run: TurnRun, payload, prompt):
             reply = response.question
     await run.ready(db, hold=True)
     if review:
-        changed = await db.scalar(text("""UPDATE coach_projects SET revision=revision+1
+        changed = await db.scalar(text("""UPDATE projects SET revision=revision+1
             WHERE id=:p AND user_id=:u AND revision=:rev RETURNING id"""),
             {"p": project, "u": owner, "rev": state["revision"]})
         if changed is None:
             raise HTTPException(409, "项目已更新，请刷新后重试")
         await db.execute(text("""
-            INSERT INTO coach_documents(project_id,name,content,coach_memory)
+            INSERT INTO project_documents(project_id,name,content,agent_writable)
             VALUES (:p,:name,:template || :review,true)
             ON CONFLICT (project_id,name) DO UPDATE SET
-                content=coach_documents.content || :review, version=coach_documents.version+1
-            WHERE coach_documents.coach_memory
+                content=project_documents.content || :review, version=project_documents.version+1
+            WHERE project_documents.agent_writable
         """), {"p": project, "name": PROGRESS_NAME, "template": PROGRESS_TEMPLATE,
               "review": "\n\n- 模拟面试待复习：" + review})
     for role, content in (("user", payload.content), ("assistant", reply)):
-        await db.execute(text("""INSERT INTO coach_messages
+        await db.execute(text("""INSERT INTO project_messages
             (project_id,session_id,turn_id,role,content,interview_id,interview_action)
             VALUES (:p,:session,:token,:role,:content,:sid,:action)"""),
             dict(p=project, session=run.session_id, token=run.token, role=role, content=content,

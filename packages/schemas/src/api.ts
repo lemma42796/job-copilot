@@ -588,10 +588,10 @@ export interface paths {
         readonly get?: never;
         readonly put?: never;
         /**
-         * Coach Turn
+         * Legacy Project Turn
          * @description 兼容原项目对话接口，新界面通过会话接口提交并查询进度。
          */
-        readonly post: operations["coach_turn_api_projects__project_id__turns_post"];
+        readonly post: operations["legacy_project_turn_api_projects__project_id__turns_post"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -608,6 +608,8 @@ export interface components {
             readonly user_id: number;
             /** Balance Cny */
             readonly balance_cny: string;
+            /** Frozen Cny */
+            readonly frozen_cny: string;
             /** Total Topup Cny */
             readonly total_topup_cny: string;
             /** Total Spent Cny */
@@ -2498,7 +2500,7 @@ export interface operations {
             };
         };
     };
-    readonly coach_turn_api_projects__project_id__turns_post: {
+    readonly legacy_project_turn_api_projects__project_id__turns_post: {
         readonly parameters: {
             readonly query?: never;
             readonly header?: {

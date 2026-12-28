@@ -11,6 +11,7 @@ from jobcopilot_api.infra.logging import setup_logging
 from jobcopilot_api.infra.llm import close_quota
 from jobcopilot_api.infra.project_live_preview import close as close_live_preview
 from jobcopilot_api.infra.queue import close_queue
+from jobcopilot_api.services.model_billing import recover_forever
 from jobcopilot_api.settings import settings
 from jobcopilot_api.workers import job_worker, project_chat, project_index
 
@@ -37,6 +38,7 @@ async def _amain() -> None:
         llm_max_concurrency=settings.llm_max_concurrency,
     )
     tasks = [
+        asyncio.create_task(recover_forever(stop), name="billing_recovery"),
         asyncio.create_task(job_worker.run_forever(stop), name="job_worker"),
         asyncio.create_task(project_index.run_forever(stop), name="project_index"),
         asyncio.create_task(project_chat.run_forever(stop), name="project_chat"),

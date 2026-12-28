@@ -89,23 +89,23 @@ async def semantic_search(
 
     # 同一账号的入队请求串行做余额预估，避免不同项目同时承诺同一余额。
     await db.execute(text("""
-        SELECT pg_advisory_xact_lock(hashtextextended('coach-embedding:' || CAST(:owner AS text), 0))
+        SELECT pg_advisory_xact_lock(hashtextextended('project-embedding:' || CAST(:owner AS text), 0))
     """), args)
     task = (await db.execute(text("""
-        SELECT id FROM coach_index_tasks
+        SELECT id FROM project_index_tasks
         WHERE document_id=:doc AND version=:version
     """), args)).mappings().first()
     known = {}
     if task:
         args["task"] = task["id"]
         task = (await db.execute(text("""
-            SELECT whole_document FROM coach_index_tasks WHERE id=:task FOR UPDATE SKIP LOCKED
+            SELECT whole_document FROM project_index_tasks WHERE id=:task FOR UPDATE SKIP LOCKED
         """), args)).mappings().first()
         if task is None:
             return {"status": "indexing", "matches": []}
         result = await db.execute(text("""
             SELECT DISTINCT ON (content) content,ordinal,embedding IS NOT NULL AS ready
-            FROM coach_index_chunks WHERE task_id=:task AND content=ANY(CAST(:contents AS text[]))
+            FROM project_index_chunks WHERE task_id=:task AND content=ANY(CAST(:contents AS text[]))
             ORDER BY content, ready DESC, ordinal
         """), {**args, "contents": list(chunks)})
         known = {row["content"]: row for row in result.mappings()}
@@ -115,7 +115,7 @@ async def semantic_search(
     if not all(row["ready"] for row in known.values()):
         return {"status": "indexing", "matches": []}
     if req.heading is None and not task["whole_document"]:
-        await db.execute(text("UPDATE coach_index_tasks SET whole_document=true WHERE id=:task"), args)
+        await db.execute(text("UPDATE project_index_tasks SET whole_document=true WHERE id=:task"), args)
     await db.commit()  # 查询向量走已有的余额闸门与缓存，调用上游时释放锁。
     try:
         vector = await embed_query_cached(req.query, user_id=owner)
@@ -126,9 +126,9 @@ async def semantic_search(
         return {"status": "unavailable", "matches": []}
     result = await db.execute(text("""
         SELECT d.id AS document_id,d.name,d.version,c.ordinal,c.content AS excerpt
-        FROM coach_documents d JOIN coach_projects p ON p.id=d.project_id
-        JOIN coach_index_tasks t ON t.document_id=d.id AND t.version=d.version
-        JOIN coach_index_chunks c ON c.task_id=t.id
+        FROM project_documents d JOIN projects p ON p.id=d.project_id
+        JOIN project_index_tasks t ON t.document_id=d.id AND t.version=d.version
+        JOIN project_index_chunks c ON c.task_id=t.id
         WHERE d.project_id=:project AND p.user_id=:owner AND d.id=:doc AND d.version=:version
             AND t.id=:task AND c.ordinal=ANY(CAST(:ordinals AS int[])) AND c.embedding IS NOT NULL
         ORDER BY c.embedding <=> CAST(:vector AS vector),c.ordinal LIMIT 8
@@ -150,9 +150,9 @@ async def enqueue_missing(db, args, chunks, missing, *, whole_document: bool) ->
     cost = embed_cost_for(model=model, tokens_in=new_tokens)
     queued_tokens = await db.scalar(text("""
         SELECT coalesce(sum(octet_length(c.content)),0)
-        FROM coach_index_chunks c JOIN coach_index_tasks t ON t.id=c.task_id
-        JOIN coach_documents d ON d.id=t.document_id AND d.version=t.version
-        JOIN coach_projects p ON p.id=d.project_id
+        FROM project_index_chunks c JOIN project_index_tasks t ON t.id=c.task_id
+        JOIN project_documents d ON d.id=t.document_id AND d.version=t.version
+        JOIN projects p ON p.id=d.project_id
         WHERE p.user_id=:owner AND t.state='building' AND c.embedding IS NULL
     """), args)
     balance = (await get_balance(db, args["owner"])).balance_cny
@@ -161,23 +161,23 @@ async def enqueue_missing(db, args, chunks, missing, *, whole_document: bool) ->
 
     if "task" not in args:
         args["task"] = await db.scalar(text("""
-            INSERT INTO coach_index_tasks(document_id,version,state) VALUES (:doc,:version,'building')
+            INSERT INTO project_index_tasks(document_id,version,state) VALUES (:doc,:version,'building')
             RETURNING id
         """), args)
 
     ordinal = await db.scalar(text("""
-        SELECT coalesce(max(ordinal)+1,0) FROM coach_index_chunks WHERE task_id=:task
+        SELECT coalesce(max(ordinal)+1,0) FROM project_index_chunks WHERE task_id=:task
     """), args)
     records = [{"task": args["task"], "ordinal": ordinal + i, "heading": chunks[body], "body": body}
                for i, body in enumerate(body for body in chunks if body in missing)]
     statement = text("""
-        INSERT INTO coach_index_chunks(task_id,ordinal,heading,content)
+        INSERT INTO project_index_chunks(task_id,ordinal,heading,content)
         VALUES (:task,:ordinal,:heading,:body)
     """)
     for start in range(0, len(records), 256):
         await db.execute(statement, records[start:start + 256])
     await db.execute(text("""
-        UPDATE coach_index_tasks SET state='building',
+        UPDATE project_index_tasks SET state='building',
             whole_document=whole_document OR :whole_document,
             attempts=CASE WHEN state='building' THEN attempts ELSE 0 END,
             published=CASE WHEN state='building' THEN published ELSE false END,

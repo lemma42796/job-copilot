@@ -63,7 +63,7 @@ def _project_reply(request: ProviderRequest) -> str:
 
 def _loadtest_decision(request: ProviderRequest) -> dict[str, Any] | None:
     if (settings.env != "test" or not settings.stub_project_chat_loadtest
-            or request.feature != "project_coach"
+            or request.feature != "project_chat"
             or not request.system.startswith("你是一对一面试教练。")):
         return None
     context, _ = json.JSONDecoder().raw_decode(request.user.lstrip())
@@ -124,7 +124,7 @@ class StubProvider(Provider):
                     content = await _stream_loadtest_decision(decision, on_token)
                 else:
                     content = _project_reply(request)
-                    if request.feature == "project_coach" and request.response_format is not None:
+                    if request.feature == "project_chat" and request.response_format is not None:
                         content = json.dumps({"reasoning_summary": "我会先结合项目资料确认问题重点。",
                                               **json.loads(content)}, ensure_ascii=False)
                         for start in range(0, len(content), 4):

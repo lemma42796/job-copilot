@@ -21,7 +21,7 @@ from time import monotonic
 from jobcopilot_api.infra.embedder import get_embedder
 from jobcopilot_api.llm import breaker
 from jobcopilot_api.llm.admission import get_llm_admission_gate
-from jobcopilot_api.llm.embedders import EMBED_BATCH_LIMIT, EmbeddingResult
+from jobcopilot_api.llm.embedders import EMBED_BATCH_LIMIT, DashscopeEmbedder, EmbeddingResult
 from jobcopilot_api.llm.errors import LLMUpstreamError
 from jobcopilot_api.llm.usage import FEATURE_EMBEDDING, record_usage
 from jobcopilot_api.services import billing_service
@@ -56,13 +56,19 @@ async def embed_batch(
     await billing_service.assert_can_spend(user_id)
     breaker.check()
     embedder = get_embedder()
+    metered = isinstance(embedder, DashscopeEmbedder) and user_id is not None
     started = monotonic()
     try:
         async with get_llm_admission_gate():
-            result = await embedder.embed(texts)
+            if isinstance(embedder, DashscopeEmbedder):
+                result = await embedder.embed(texts, user_id=user_id)
+            else:
+                result = await embedder.embed(texts)
     except LLMUpstreamError as exc:
         if exc.upstream_status_code == 429:
             breaker.record_rate_limited()
+        if metered:
+            raise
         await record_usage(
             user_id=user_id,
             feature=FEATURE_EMBEDDING,
@@ -77,6 +83,8 @@ async def embed_batch(
         )
         raise
     breaker.record_success()
+    if metered:
+        return result
     await record_usage(
         user_id=user_id,
         feature=FEATURE_EMBEDDING,

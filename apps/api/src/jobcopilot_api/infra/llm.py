@@ -56,6 +56,7 @@ def _build_default_client() -> LLMClient:
     )
     return BaseLLMClient(
         provider=provider,
+        meter_requests=True,
         quota=_quota,
         logger=logger,
         cache_store=cache_store,

@@ -129,7 +129,7 @@ print(json.dumps({key: getattr(settings, key) for key in keys}))
     throw new Error('Worker 参数不一致，请重新启动压测环境');
   }
   const migration = sql(`SELECT version_num FROM alembic_version
-    WHERE EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='coach_turn_runs'::regclass
+    WHERE EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='project_turn_runs'::regclass
       AND attname='preview' AND NOT attisdropped);`);
   if (!migration) throw new Error('数据库缺少项目对话 SSE 迁移，请先执行 up');
   return { migration, api: apis[0], api_count: apis.length, worker_count: workers.length, worker: settings[0] };
@@ -176,7 +176,7 @@ async function createFixture(signal = new AbortController().signal) {
 
 function prepareSessions(project, count) {
   // 空会话 API 会复用现有草稿。批量准备独立会话，定时窗口只提交消息和订阅 SSE。
-  const ids = sql(`INSERT INTO coach_sessions(project_id,title)
+  const ids = sql(`INSERT INTO project_sessions(project_id,title)
     SELECT :project, '压测会话' FROM generate_series(1, :count) RETURNING id;`, { project, count })
     .split(/\s+/).map(Number).sort((a, b) => a - b);
   if (ids.length !== count || ids.some(id => !Number.isSafeInteger(id) || id < 1)) {
@@ -193,7 +193,7 @@ const expectedEvents = [
 function auditStage(project, sessions) {
   const rows = JSON.parse(sql(`
 WITH runs AS (
-  SELECT r.* FROM coach_turn_runs r JOIN coach_sessions s ON s.id=r.session_id
+  SELECT r.* FROM project_turn_runs r JOIN project_sessions s ON s.id=r.session_id
   WHERE s.project_id=:project AND s.id BETWEEN :first AND :last
 ), observed AS (
   SELECT e.run_id, jsonb_agg(
@@ -206,13 +206,13 @@ WITH runs AS (
   min(e.created_at) FILTER (WHERE e.kind='queued') AS queued_at,
   min(e.created_at) FILTER (WHERE e.kind='running') AS started_at,
   min(e.created_at) FILTER (WHERE e.kind IN ('succeeded','failed','paused','interrupted')) AS terminal_at
-  FROM coach_session_events e JOIN runs r ON r.id=e.run_id
+  FROM project_session_events e JOIN runs r ON r.id=e.run_id
   WHERE e.kind IN ('model_result','tool_started','tool_result','queued','running',
                    'succeeded','failed','paused','interrupted')
   GROUP BY e.run_id
 ), calls AS (
   SELECT trace_id, count(*) AS total, count(*) FILTER (WHERE success AND NOT cached) AS uncached
-  FROM llm_calls WHERE related_entity='coach_project' AND related_id=:project AND feature='project_coach'
+  FROM llm_calls WHERE related_entity='project' AND related_id=:project AND feature='project_chat'
   GROUP BY trace_id
 )
 SELECT coalesce(json_agg(json_build_object(
@@ -491,7 +491,7 @@ function recordResourcePeak(peaks, sample) {
 async function run(options) {
   const stack = stackSettings();
   const broker = brokerPrefetch(stack, options['expect-prefetch']);
-  const active = sql(`SELECT count(*) FROM coach_turn_runs WHERE state IN ('queued','running','pausing');`);
+  const active = sql(`SELECT count(*) FROM project_turn_runs WHERE state IN ('queued','running','pausing');`);
   if (Number(active)) throw new Error(`环境有 ${active} 个未结束的 Agent 任务，等待清空后再开始`);
   const guard = new Worker(new URL('./project_chat_resources.mjs', import.meta.url), { workerData: { root, composeArgs } });
   const controller = new AbortController();
