@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from jobcopilot_api import __version__
+from jobcopilot_api.infra import telemetry
 from jobcopilot_api.settings import settings
 
 # Langfuse SDK 走 LANGFUSE_* 命名,本项目 settings 走 JOBCOPILOT_ 前缀;
@@ -46,9 +47,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 都搬到独立的 worker 容器(`python -m jobcopilot_api.workers.main`)。
     # API 多进程 / 多副本后,后台任务挂在 lifespan 里会被每个进程各跑一份,
     # 既重复调用上游也重复扣费。
+    stop_telemetry = telemetry.start("api")
     try:
         yield
     finally:
+        if stop_telemetry:
+            stop_telemetry()
         await close_turn_notifications()
         await close_live_preview()
         await close_quota()

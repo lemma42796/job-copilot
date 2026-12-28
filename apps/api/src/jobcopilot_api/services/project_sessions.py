@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, StringConstraints, model_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from jobcopilot_api.infra import telemetry
 from jobcopilot_api.infra.llm import get_llm_client
 from jobcopilot_api.infra import project_live_preview
 from jobcopilot_api.infra.project_turn_notifications import ensure_turn_listener, subscribe
@@ -220,13 +221,15 @@ async def observe_turn(sessionmaker, run_id: int, *, delta=False, cursor=""):
     position = "0-0"
     resume = awaiting_snapshot = False
     refresh_at = 0.0
+    first_visible = not cursor
     with subscribe(run_id) as changed:
         while loop.time() < deadline:
             if changed.is_set() or loop.time() >= refresh_at:
                 changed.clear()
                 await ensure_turn_listener()
                 async with sessionmaker() as db:
-                    found = await rows(db, """SELECT state,error,
+                    found = await rows(db, f"""SELECT state,error,
+                        {telemetry.QUEUE_CONTEXT if first_visible else "NULL"} AS queued_context,
                         CASE WHEN lease_until>now() THEN lease_key END AS lease,
                         preview->>'summary' AS summary,
                         CASE WHEN state='succeeded' THEN (
@@ -237,6 +240,8 @@ async def observe_turn(sessionmaker, run_id: int, *, delta=False, cursor=""):
                     return
                 row = found[0]
                 if row["state"] not in ("queued", "running", "pausing"):
+                    if first_visible and ((row["summary"] or "").strip() or (row["reply"] or "").strip()):
+                        telemetry.milestone("sse.first_visible", row.get("queued_context"), run_id)
                     yield turn_frame(row, summary=row["summary"] or "", reply=row["reply"] or "")
                     return
                 owner = str(row["lease"] or "")
@@ -282,6 +287,9 @@ async def observe_turn(sessionmaker, run_id: int, *, delta=False, cursor=""):
                     summary, reply = "", ""
                 summary += fields["summary"]
                 reply += fields["reply"]
+                if first_visible and (summary.strip() or reply.strip()):
+                    telemetry.milestone("sse.first_visible", row.get("queued_context"), run_id)
+                    first_visible = False
                 yield turn_frame(row, summary=summary, reply=reply, append=delta and not reset,
                                  tool=fields.get("tool"), tool_state=fields.get("tool_state"),
                                  lease=lease, seq=seq, message_id=message_id)
@@ -330,7 +338,7 @@ async def queue_turn(db: AsyncSession, project: int, session_id: int, payload: T
     if payload.images:
         event["image_count"] = len(payload.images)
     await add_event(db, session_id, "user_message", event, run_id=run["id"])
-    await add_event(db, session_id, "queued", {}, run_id=run["id"])
+    await add_event(db, session_id, "queued", telemetry.queued(run["id"]), run_id=run["id"])
     return run
 
 
@@ -381,7 +389,10 @@ async def control_locked(db, session_id, current, action):
         preview=CASE WHEN :state='queued' THEN NULL ELSE preview END,
         published=CASE WHEN :state='queued' THEN false ELSE published END
         WHERE id=:run RETURNING {RUN_FIELDS}""", state=new_state, run=current["id"])
-    await add_event(db, session_id, new_state, {"action": action}, run_id=current["id"])
+    data = {"action": action}
+    if new_state == "queued":
+        data.update(telemetry.queued(current["id"]))
+    await add_event(db, session_id, new_state, data, run_id=current["id"])
     return updated[0]
 
 

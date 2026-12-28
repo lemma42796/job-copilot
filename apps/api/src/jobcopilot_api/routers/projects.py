@@ -4,13 +4,14 @@ import json
 from datetime import date, datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
 
+from jobcopilot_api.infra import telemetry
 from jobcopilot_api.infra.auth import CurrentUserId
 from jobcopilot_api.infra.db import get_session, get_sessionmaker
 from jobcopilot_api.project_memory import PLAN_TEMPLATES, PROGRESS_NAME, PROJECT_GUIDE_V2
@@ -199,9 +200,11 @@ async def list_sessions(project: Project, session: Session):
 
 
 @router.post("/{project_id}/sessions", status_code=201, response_model=SessionItem)
-async def create_session(project: Project, session: Session, payload: TurnInput | None = None):
-    saved = await project_sessions.start_session(session, project, payload)
-    await session.commit()
+async def create_session(project: Project, session: Session, response: Response, payload: TurnInput | None = None):
+    with telemetry.stage("chat.submit"):
+        telemetry.set_trace_header(response.headers)
+        saved = await project_sessions.start_session(session, project, payload)
+        await session.commit()
     return saved
 
 
@@ -218,12 +221,14 @@ async def get_latest_turn(project: Project, session_id: int, session: Session):
 
 
 @router.post("/{project_id}/sessions/{session_id}/turns", status_code=202, response_model=RunStatus)
-async def submit_turn(request: Request, user_id: CurrentUserId,
+async def submit_turn(request: Request, response: Response, user_id: CurrentUserId,
                       payload: TurnInput, project: Project, session_id: int, session: Session):
-    run = await project_sessions.queue_turn(
-        session, project, session_id, payload, owner=user_id,
-        recovery_prompt=request.app.state.prompt_versions[("project_control", "v1.0.0")])
-    await session.commit()
+    with telemetry.stage("chat.submit"):
+        telemetry.set_trace_header(response.headers)
+        run = await project_sessions.queue_turn(
+            session, project, session_id, payload, owner=user_id,
+            recovery_prompt=request.app.state.prompt_versions[("project_control", "v1.0.0")])
+        await session.commit()
     return run
 
 
@@ -258,11 +263,13 @@ async def get_turn_image(project: Project, session_id: int, run_id: int,
 
 
 @router.post("/{project_id}/sessions/{session_id}/turns/{run_id}/{action}", response_model=RunStatus)
-async def control_turn(project: Project, session_id: int, run_id: int,
+async def control_turn(response: Response, project: Project, session_id: int, run_id: int,
                        action: Literal["pause", "resume"], session: Session):
     await project_sessions.require_session(session, project, session_id)
-    run = await project_sessions.control_turn(session, session_id, run_id, action)
-    await session.commit()
+    with telemetry.stage("chat.control"):
+        telemetry.set_trace_header(response.headers)
+        run = await project_sessions.control_turn(session, session_id, run_id, action)
+        await session.commit()
     return run
 
 
@@ -422,18 +429,20 @@ async def update_resume(resume_id: int, payload: ResumeInput, project: Project,
 
 @router.post("/{project_id}/turns")
 async def legacy_project_turn(
-    request: Request, user_id: CurrentUserId, payload: TurnInput, project: Project, session: Session,
+    request: Request, response: Response, user_id: CurrentUserId, payload: TurnInput, project: Project, session: Session,
 ):
     """兼容原项目对话接口，新界面通过会话接口提交并查询进度。"""
     session_id = await project_sessions.get_default(session, project)
     prior = await project_sessions.saved_turn(session, session_id, payload.turn_id)
     if prior:
         return prior
-    run = await project_sessions.queue_turn(
-        session, project, session_id, payload, owner=user_id,
-        recovery_prompt=request.app.state.prompt_versions[("project_control", "v1.0.0")])
-    token = run["turn_id"]
-    await session.commit()
+    with telemetry.stage("chat.submit"):
+        telemetry.set_trace_header(response.headers)
+        run = await project_sessions.queue_turn(
+            session, project, session_id, payload, owner=user_id,
+            recovery_prompt=request.app.state.prompt_versions[("project_control", "v1.0.0")])
+        token = run["turn_id"]
+        await session.commit()
     while run["state"] in ("queued", "running", "pausing"):
         await asyncio.sleep(0.5)
         run = (await rows(session, """SELECT id,state,error FROM project_turn_runs

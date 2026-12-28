@@ -23,7 +23,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from time import monotonic
+from time import monotonic, time_ns
 from typing import Any, Protocol
 
 import structlog
@@ -38,6 +38,7 @@ from tenacity import (
 )
 from tenacity.wait import wait_base
 
+from jobcopilot_api.infra import telemetry
 from jobcopilot_api.llm.quota import Quota
 from jobcopilot_api.settings import settings
 from jobcopilot_api.llm import breaker
@@ -701,8 +702,26 @@ class BaseLLMClient:
             raise LLMTimeoutError("模型请求等待额度超时") from exc
 
     async def _dispatch(self, request: ProviderRequest, *, on_token: OnTokenCallback | None) -> ProviderResponse:
+        async def send() -> ProviderResponse:
+            if not telemetry.active():
+                return await self._provider.complete(request, on_token=on_token)
+            started = time_ns()
+
+            async def first_chunk(piece: str) -> None:
+                nonlocal started
+                if started and piece:
+                    with telemetry.stage("model.first_chunk", since=started):
+                        started = 0
+                if on_token is not None:
+                    await on_token(piece)
+
+            with telemetry.stage("model.request"):
+                return await self._provider.complete(
+                    request, on_token=first_chunk if on_token is not None else None
+                )
+
         if request.billing is None:
-            return await self._provider.complete(request, on_token=on_token)
+            return await send()
 
         from jobcopilot_api.llm.pricing import price_table
         from jobcopilot_api.llm.providers.dashscope import chat_completion_options
@@ -719,7 +738,7 @@ class BaseLLMClient:
         estimate = (size * max(rates.in_, rates.cache_creation_in) + output_limit * rates.out) / 1_000_000
         call = LlmCall(**request.billing, model=request.model, feature=request.feature,
                        thinking_mode=request.thinking_mode, billing_channel="generation")
-        return await metered(call, estimate, lambda: self._provider.complete(request, on_token=on_token),
+        return await metered(call, estimate, send,
             lambda r: cost_for(model=request.model, tokens_in=r.tokens_in, tokens_out=r.tokens_out,
                                cached_tokens=r.cached_tokens, cache_creation_input_tokens=r.cache_creation_input_tokens))
 
@@ -729,7 +748,8 @@ class BaseLLMClient:
         async with AsyncExitStack() as stack:
             if self._quota is None:
                 if self._concurrency_gate_factory:
-                    await stack.enter_async_context(self._concurrency_gate_factory())
+                    with telemetry.stage("model.quota", enabled=telemetry.active()):
+                        await stack.enter_async_context(self._concurrency_gate_factory())
                 return await self._dispatch(request, on_token=on_token)
 
             messages = request.messages if request.messages is not None else [
@@ -740,9 +760,10 @@ class BaseLLMClient:
             try:
                 async with asyncio.timeout(settings.llm_wait_seconds):
                     gate = self._concurrency_gate_factory() if self._concurrency_gate_factory else None
-                    reservation = await self._quota.acquire(
-                        request.model, (size + 2) // 3, stack, gate
-                    )
+                    with telemetry.stage("model.quota", enabled=telemetry.active()):
+                        reservation = await self._quota.acquire(
+                            request.model, (size + 2) // 3, stack, gate
+                        )
             except TimeoutError as exc:
                 raise _AdmissionTimeout from exc
 

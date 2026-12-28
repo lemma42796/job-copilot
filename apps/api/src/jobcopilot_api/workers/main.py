@@ -7,6 +7,7 @@ import signal
 
 import structlog
 
+from jobcopilot_api.infra import telemetry
 from jobcopilot_api.infra.logging import setup_logging
 from jobcopilot_api.infra.llm import close_quota
 from jobcopilot_api.infra.project_live_preview import close as close_live_preview
@@ -23,6 +24,7 @@ async def _amain() -> None:
     if "llm_max_concurrency" not in settings.model_fields_set:
         settings.llm_max_concurrency = settings.job_worker_concurrency
     setup_logging()
+    stop_telemetry = telemetry.start("worker")
     stop = asyncio.Event()
 
     loop = asyncio.get_running_loop()
@@ -50,6 +52,8 @@ async def _amain() -> None:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
 
+    if stop_telemetry:
+        stop_telemetry()
     await close_quota()
     await close_queue()
     await close_live_preview()

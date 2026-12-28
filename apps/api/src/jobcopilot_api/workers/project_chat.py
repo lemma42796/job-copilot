@@ -1,12 +1,13 @@
 """RabbitMQ 投递项目会话回合，归属、进度和租约以数据库为准。"""
 import asyncio
-from time import monotonic
+from time import monotonic, time_ns
 from uuid import uuid4
 
 import structlog
 from fastapi import HTTPException
 from sqlalchemy import text
 
+from jobcopilot_api.infra import telemetry
 from jobcopilot_api.infra.db import get_sessionmaker
 from jobcopilot_api.infra.project_text_pool import ProjectTextPool
 from jobcopilot_api.infra.prompts import load_prompt_versions
@@ -40,12 +41,15 @@ async def dispatch(queue: RabbitMQJobQueue, stop: asyncio.Event) -> None:
                                 {"reason": "worker_lease_expired"}, run_id=row["id"])
 
         async with get_sessionmaker()() as db, db.begin():
-            run_id = await db.scalar(text("""SELECT id FROM project_turn_runs
-                WHERE state='queued' AND NOT published ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"""))
-            if run_id is not None:
-                await queue.publish(run_id)
+            pending = await rows(db, f"""SELECT r.id, {telemetry.QUEUE_CONTEXT} AS carrier
+                FROM project_turn_runs r WHERE state='queued' AND NOT published
+                ORDER BY id LIMIT 1 FOR UPDATE OF r SKIP LOCKED""")
+            if pending:
+                run_id = pending[0]["id"]
+                with telemetry.stage("rabbitmq.publish", carrier=pending[0]["carrier"] or {}, run_id=run_id):
+                    await queue.publish(run_id)
                 await db.execute(text("UPDATE project_turn_runs SET published=true WHERE id=:id"), {"id": run_id})
-        if run_id is None:
+        if not pending:
             await asyncio.sleep(settings.job_poll_interval_s)
 
 
@@ -66,6 +70,7 @@ async def heartbeat(run: TurnRun) -> None:
 
 
 async def handle(run_id, prompts, text_pool: ProjectTextPool) -> None:
+    claim_started = time_ns()
     lease = uuid4()
     async with get_sessionmaker()() as db, db.begin():
         started = monotonic()
@@ -73,7 +78,8 @@ async def handle(run_id, prompts, text_pool: ProjectTextPool) -> None:
             SET state='running',preview=NULL,lease_key=:lease,lease_until=now()+{LEASE_TIME}
             FROM project_sessions s JOIN projects p ON p.id=s.project_id
             WHERE r.id=:id AND r.session_id=s.id AND r.state='queued'
-            RETURNING r.session_id,r.turn_id,r.payload,s.project_id,p.user_id""", id=run_id, lease=lease)
+            RETURNING r.session_id,r.turn_id,r.payload,s.project_id,p.user_id,
+                {telemetry.QUEUE_CONTEXT} AS carrier""", id=run_id, lease=lease)
         if not claimed:
             return
         row = claimed[0]
@@ -81,6 +87,15 @@ async def handle(run_id, prompts, text_pool: ProjectTextPool) -> None:
                       prompts[("project_session_summary", "v1.0.0")])
         await add_event(db, run.session_id, "running", {}, run_id=run.id)
 
+    carrier = row.get("carrier") or {}
+    with telemetry.stage("chat.claim", carrier=carrier, run_id=run_id, since=claim_started):
+        pass
+    telemetry.milestone("chat.queue", carrier, run_id)
+    with telemetry.stage("chat.execute", carrier=carrier, run_id=run_id):
+        await execute(run, row, prompts, text_pool, started)
+
+
+async def execute(run: TurnRun, row: dict, prompts, text_pool: ProjectTextPool, started: float) -> None:
     run.preview.valid_until = started + LEASE_SECONDS
     publisher = asyncio.create_task(run.preview.publish())
     pulse = asyncio.create_task(heartbeat(run))
@@ -108,6 +123,7 @@ async def handle(run_id, prompts, text_pool: ProjectTextPool) -> None:
     except RunStopped:
         pass
     except Exception as exc:
+        telemetry.failed()
         log.exception("project_turn_failed", run_id=run.id)
         await record_failure(run, exc)
     finally:

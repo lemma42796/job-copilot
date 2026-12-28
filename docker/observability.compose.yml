@@ -1,0 +1,46 @@
+# Local only. Merge after docker-compose.yml and any load test overrides.
+x-telemetry: &telemetry
+  JOBCOPILOT_TRACE_ENDPOINT: http://jaeger:4318/v1/traces
+
+services:
+  api:
+    environment:
+      <<: *telemetry
+      GUNICORN_CMD_ARGS: --config /app/metrics.py
+      PROMETHEUS_MULTIPROC_DIR: /run/prometheus
+    tmpfs:
+      - /run/prometheus
+    volumes:
+      - ./docker/observability/metrics.py:/app/metrics.py:ro
+  worker:
+    environment:
+      <<: *telemetry
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+      MEMORY_MAX_TRACES: "2000"
+    ports:
+      - "127.0.0.1:16686:16686"
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=24h"]
+    volumes:
+      - ./docker/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+  grafana:
+    image: grafana/grafana:12.1.1
+    entrypoint: ["/bin/sh", "-ec", 'export GF_SECURITY_ADMIN_PASSWORD=$$(cat /proc/sys/kernel/random/uuid) && exec /run.sh']
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/chat.json
+    volumes:
+      - ./docker/observability/sources.yml:/etc/grafana/provisioning/datasources/chat.yml:ro
+      - ./docker/observability/dashboards.yml:/etc/grafana/provisioning/dashboards/chat.yml:ro
+      - ./docker/observability/chat.json:/var/lib/grafana/dashboards/chat.json:ro
+    ports:
+      - "127.0.0.1:3002:3000"
