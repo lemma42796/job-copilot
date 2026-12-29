@@ -11,7 +11,7 @@ ENTRYPOINT ["/opt/start.sh"]
 
 FROM haproxy:3.2-alpine AS proxy
 USER root
-RUN apk add --no-cache postgresql16-client
+RUN apk add --no-cache postgresql-client
 COPY haproxy.cfg /usr/local/etc/haproxy/haproxy.cfg
 COPY --chmod=755 ready.sh /opt/ready.sh
 USER haproxy

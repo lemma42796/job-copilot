@@ -19,6 +19,7 @@ bootstrap:
       use_slots: true
       parameters:
         synchronous_commit: 'on'
+        wal_sync_method: open_datasync
         max_connections: 300
         wal_log_hints: 'on'
         password_encryption: scram-sha-256
