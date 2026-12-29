@@ -170,3 +170,46 @@ async def test_llm_queue_retries_until_commit_before_ack(monkeypatch):
     assert attempts == [attempts[0]] * 5
     received.ack.assert_awaited_once()
     await writer.close()
+
+
+async def test_stop_drains_delivery_before_closing_connection(monkeypatch):
+    connection, channel = node()
+    monkeypatch.setattr(broker.aio_pika, "connect", AsyncMock(return_value=connection))
+    queue = broker.RabbitMQJobQueue("amqp://a/", "jobs", prefetch=1)
+    stop, ready, entered, detached, release = (asyncio.Event() for _ in range(5))
+
+    @asynccontextmanager
+    async def iterator():
+        async def deliver():
+            yield 1
+            await asyncio.Event().wait()
+
+        try:
+            yield deliver()
+        finally:
+            detached.set()
+
+    async def process(message, handle):
+        entered.set()
+        await release.wait()
+        connection.close.assert_not_awaited()
+
+    channel.declare_queue.return_value.iterator.side_effect = iterator
+    processed = AsyncMock(side_effect=process)
+    monkeypatch.setattr(queue, "_process", processed)
+    consumer = asyncio.create_task(queue.consume(AsyncMock(), stop, ready))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert ready.is_set()
+        stop.set()
+        await asyncio.wait_for(detached.wait(), 1)
+        assert not ready.is_set()
+        connection.close.assert_not_awaited()
+        assert not consumer.done()
+        release.set()
+        await asyncio.wait_for(consumer, 1)
+        processed.assert_awaited_once()
+        connection.close.assert_awaited_once()
+    finally:
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)

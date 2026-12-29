@@ -1,0 +1,23 @@
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: worker
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: worker}
+  minReplicas: 2
+  maxReplicas: 4
+  metrics:
+    - type: External
+      external:
+        metric:
+          name: jobcopilot_queue_ready
+          selector:
+            matchLabels: {queue: jobcopilot.jobs.project-chat}
+        target: {type: AverageValue, averageValue: "4"}
+    - type: External
+      external:
+        metric:
+          name: jobcopilot_queue_ready
+          selector:
+            matchLabels: {queue: jobcopilot.jobs.project-index}
+        target: {type: AverageValue, averageValue: "1"}

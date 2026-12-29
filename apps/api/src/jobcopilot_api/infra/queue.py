@@ -167,7 +167,14 @@ class RabbitMQJobQueue(RabbitMQQueue):
                 logger.warning("rabbitmq_dispatch_pending", queue=self._name, error_type=str(exc))
                 await asyncio.sleep(settings.job_poll_interval_s)
 
-    async def consume(self, handle: Callable[[int, bool], Awaitable[None]]) -> None:
+    async def consume(
+        self,
+        handle: Callable[[int, bool], Awaitable[None]],
+        stop: asyncio.Event | None = None,
+        ready: asyncio.Event | None = None,
+    ) -> None:
+        stop = stop or asyncio.Event()
+        ready = ready or asyncio.Event()
         # 断线时旧任务继续运行。新连接和旧任务共享并发上限。
         slots = asyncio.Semaphore(self._prefetch)
 
@@ -177,14 +184,19 @@ class RabbitMQJobQueue(RabbitMQQueue):
             finally:
                 slots.release()
 
-        async with asyncio.TaskGroup() as tasks:
-            while True:
+        async def receive(tasks: asyncio.TaskGroup) -> None:
+            while not stop.is_set():
                 try:
                     queue = await self._consumer.get()
                     await queue.channel.set_qos(prefetch_count=self._prefetch, timeout=BROKER_TIMEOUT_S)
                     async with queue.iterator() as messages:
+                        ready.set()
                         async for message in messages:
                             await slots.acquire()
+                            if stop.is_set():
+                                slots.release()
+                                await message.nack(requeue=True)
+                                return
                             tasks.create_task(process(message))
                 except (Exception, asyncio.CancelledError) as exc:
                     # 连接中断可能取消底层 AMQP Future。只向外传播任务本身的取消。
@@ -195,8 +207,19 @@ class RabbitMQJobQueue(RabbitMQQueue):
                         "rabbitmq_consumer_disconnected", queue=self._name, error_type=type(exc).__name__
                     )
                 finally:
-                    await self._consumer.close()
+                    ready.clear()
+                    if not stop.is_set():
+                        await self._consumer.close()
                 await asyncio.sleep(settings.job_poll_interval_s)
+
+        # 只取消取消息的协程，已交给处理器的消息仍需在原连接上确认。
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                receiver = tasks.create_task(receive(tasks))
+                await stop.wait()
+                receiver.cancel()
+        finally:
+            await self._consumer.close()
 
     async def _process(
         self, message: AbstractIncomingMessage, handle: Callable[[int, bool], Awaitable[None]]

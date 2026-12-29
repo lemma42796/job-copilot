@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
+from pathlib import Path
 
 import structlog
 
@@ -16,6 +18,20 @@ from jobcopilot_api.settings import settings
 from jobcopilot_api.workers import project_chat, project_index
 
 logger = structlog.get_logger(__name__)
+
+
+async def _heartbeat(directory: Path, stop: asyncio.Event, *consumers: asyncio.Event) -> None:
+    ready = directory / "ready"
+    try:
+        while not stop.is_set():
+            (directory / "live").touch()
+            if all(event.is_set() for event in consumers):
+                ready.touch()
+            else:
+                ready.unlink(missing_ok=True)
+            await asyncio.sleep(2)
+    finally:
+        ready.unlink(missing_ok=True)
 
 
 async def _amain() -> None:
@@ -39,17 +55,22 @@ async def _amain() -> None:
         job_worker_concurrency=settings.job_worker_concurrency,
         llm_max_concurrency=settings.llm_max_concurrency,
     )
+    index_ready, chat_ready = asyncio.Event(), asyncio.Event()
+    writes = asyncio.create_task(buffer.consume(), name="llm_writes")
     tasks = [
-        asyncio.create_task(buffer.consume(), name="llm_writes"),
         asyncio.create_task(recover_forever(stop), name="billing_recovery"),
-        asyncio.create_task(project_index.run_forever(stop), name="project_index"),
-        asyncio.create_task(project_chat.run_forever(stop), name="project_chat"),
+        asyncio.create_task(project_index.run_forever(stop, index_ready), name="project_index"),
+        asyncio.create_task(project_chat.run_forever(stop, chat_ready), name="project_chat"),
     ]
+    if directory := os.getenv("JOBCOPILOT_PROBE_DIR"):
+        tasks.append(asyncio.create_task(_heartbeat(Path(directory), stop, index_ready, chat_ready)))
+
     await stop.wait()
     logger.info("worker_process_stopping")
-    for task in tasks:
-        task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    # 业务任务完成前保留统计写入和模型客户端。未确认的统计批次会重投。
+    await asyncio.gather(*tasks)
+    writes.cancel()
+    await asyncio.gather(writes, return_exceptions=True)
 
     if stop_telemetry:
         stop_telemetry()

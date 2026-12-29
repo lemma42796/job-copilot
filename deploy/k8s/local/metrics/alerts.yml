@@ -1,0 +1,19 @@
+groups:
+  - name: autoscaling
+    rules:
+      - alert: JobCopilotQueueMetricMissing
+        expr: |
+          absent(rabbitmq_detailed_queue_messages_ready{queue="jobcopilot.jobs.project-chat"})
+          or absent(rabbitmq_detailed_queue_messages_ready{queue="jobcopilot.jobs.project-index"})
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: '队列 {{ $labels.queue }} 缺少 ready 指标，检查 RabbitMQ 和采集状态'
+      - alert: JobCopilotHpaInactive
+        expr: |
+          kube_horizontalpodautoscaler_status_condition{condition="ScalingActive",status="true",horizontalpodautoscaler=~"api|worker"} == 0
+          or up{job="hpa-state"} == 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: 'HPA 无法计算副本数或状态采集中断，检查 Metrics Server、Adapter 和 HPA 事件'

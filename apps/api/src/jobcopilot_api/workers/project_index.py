@@ -83,7 +83,7 @@ async def dispatch(queue: RabbitMQJobQueue, stop: asyncio.Event) -> None:
             await asyncio.sleep(2)
 
 
-async def run_forever(stop: asyncio.Event) -> None:
+async def run_forever(stop: asyncio.Event, ready: asyncio.Event | None = None) -> None:
     queue = RabbitMQJobQueue(settings.rabbitmq_url.strip(), settings.job_queue_name + ".project-index",
                              prefetch=settings.project_index_concurrency)
     try:
@@ -91,7 +91,7 @@ async def run_forever(stop: asyncio.Event) -> None:
             try:
                 async with asyncio.TaskGroup() as group:
                     group.create_task(queue.run_dispatch(dispatch, stop))
-                    group.create_task(queue.consume(handle))
+                    group.create_task(queue.consume(handle, stop, ready))
             except Exception:
                 log.exception("project index queue disconnected")
                 await queue.close()

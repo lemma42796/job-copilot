@@ -1,0 +1,23 @@
+prometheus:
+  url: http://prometheus.jobcopilot-lab.svc
+  port: 9090
+metricsRelistInterval: 30s
+resources:
+  requests: {cpu: 50m, memory: 64Mi}
+  limits: {cpu: 300m, memory: 256Mi}
+rules:
+  default: false
+  external:
+    - seriesQuery: 'rabbitmq_detailed_queue_messages_ready{namespace="jobcopilot-lab",vhost="/",queue!=""}'
+      resources:
+        overrides:
+          namespace: {resource: namespace}
+      name:
+        matches: ^rabbitmq_detailed_queue_messages_ready$
+        as: jobcopilot_queue_ready
+      # 每条逻辑队列只取一份。过期或缺失不返回样本，不能补零。
+      metricsQuery: |
+        max by (namespace, queue) (
+          <<.Series>>{<<.LabelMatchers>>,vhost="/"}
+          and (timestamp(<<.Series>>{<<.LabelMatchers>>,vhost="/"}) > time() - 30)
+        )

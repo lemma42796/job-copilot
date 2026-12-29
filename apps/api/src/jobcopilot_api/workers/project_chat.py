@@ -149,7 +149,7 @@ async def record_failure(run: TurnRun, exc: Exception) -> None:
             pass
 
 
-async def run_forever(stop: asyncio.Event) -> None:
+async def run_forever(stop: asyncio.Event, ready: asyncio.Event | None = None) -> None:
     queue = RabbitMQJobQueue(settings.rabbitmq_url.strip(), settings.job_queue_name + ".project-chat",
                              prefetch=settings.job_worker_concurrency)
     text_pool = ProjectTextPool()
@@ -163,7 +163,7 @@ async def run_forever(stop: asyncio.Event) -> None:
 
                 async with asyncio.TaskGroup() as group:
                     group.create_task(queue.run_dispatch(dispatch, stop))
-                    group.create_task(queue.consume(consume))
+                    group.create_task(queue.consume(consume, stop, ready))
             except Exception:
                 log.exception("project_chat_worker_disconnected")
                 await queue.close()

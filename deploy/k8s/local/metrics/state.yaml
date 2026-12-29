@@ -1,0 +1,8 @@
+fullnameOverride: hpa-state
+collectors: [horizontalpodautoscalers]
+releaseNamespace: true
+rbac:
+  useClusterRole: false
+resources:
+  requests: {cpu: 25m, memory: 32Mi}
+  limits: {cpu: 200m, memory: 128Mi}
