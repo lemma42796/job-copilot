@@ -25,10 +25,7 @@ ALEMBIC_INI = Path(__file__).resolve().parents[2] / "alembic.ini"
 
 # v2 业务表 + 沿用层(LLM cost / cache / prompt 版本)。M0 alembic 0016 落地。
 EXPECTED_TABLES = {
-    # 0025 重建用户表，旧通用任务下线后仍保留历史表。
     "users",
-    "jobs",
-    "job_events",
     "project_turn_runs",
     "project_index_tasks",
     # v2 笔记 SR 闭环
@@ -111,6 +108,8 @@ def test_migration_upgrade_v2_schema(pg_async_url: str) -> None:
             assert EXPECTED_TABLES.issubset(tables), (
                 f"missing: {EXPECTED_TABLES - tables}"
             )
+
+            assert {"jobs", "job_events"}.isdisjoint(tables)
 
             # v1 业务表已 DROP(0016 一波清)
             v1_tables = {

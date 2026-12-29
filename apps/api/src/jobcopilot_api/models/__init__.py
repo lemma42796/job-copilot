@@ -13,14 +13,12 @@ v2 业务表(M0 alembic 0016 落地,本 __init__.py re-export 保证 alembic env
 P0-P3 并发改造新增:
 - 用户体系:User(所有业务表带 user_id)
 - 余额账本:UserBalance / BalanceTransaction
-- 历史任务表:Job / JobEvent
 """
 
 from __future__ import annotations
 
 from jobcopilot_api.models.balance import BalanceTransaction, UserBalance
 from jobcopilot_api.models.base import Base, IDMixin, TimestampMixin
-from jobcopilot_api.models.job import Job, JobEvent
 from jobcopilot_api.models.jd import Jd
 from jobcopilot_api.models.jd_analysis import JdAnalysis
 from jobcopilot_api.models.knowledge_gap import KnowledgeGap
@@ -43,8 +41,6 @@ __all__ = [
     "IDMixin",
     "Jd",
     "JdAnalysis",
-    "Job",
-    "JobEvent",
     "KnowledgeGap",
     "LlmCall",
     "LlmResponseCache",

@@ -147,7 +147,7 @@ services:
       # P2:每进程连接池。api 是 2 副本 × 2 进程 → 4 × (20+20) = 160 连接上限。
       JOBCOPILOT_DB_POOL_SIZE: ${JOBCOPILOT_DB_POOL_SIZE:-20}
       JOBCOPILOT_DB_MAX_OVERFLOW: ${JOBCOPILOT_DB_MAX_OVERFLOW:-20}
-      # P4:任务队列。留空则 worker 退化为轮询 jobs 表(仍然多副本安全)。
+      # 项目对话和资料索引共用 RabbitMQ 连接配置。
       JOBCOPILOT_RABBITMQ_URL: ${JOBCOPILOT_RABBITMQ_URL-amqp://jobcopilot:jobcopilot@rabbitmq:5672/}
       # P7:过载保护。
       JOBCOPILOT_QUEUE_HIGH_WATERMARK: ${JOBCOPILOT_QUEUE_HIGH_WATERMARK:-500}
