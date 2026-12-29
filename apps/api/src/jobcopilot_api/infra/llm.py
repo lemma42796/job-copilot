@@ -4,8 +4,7 @@ Mirrors the lazy-cache style of `infra.db`: a process-level singleton built
 on first access, so endpoints share one underlying connection pool. Tests
 override via `app.dependency_overrides[get_llm_client]`.
 
-The default `CallLogger` is `DBCallLogger`, which writes every call to the
-`llm_calls` table on its own session (see `llm.db_logger` for the rationale).
+Non-billable logs and exact cache hits publish to a separate durable queue.
 """
 
 from __future__ import annotations
@@ -19,9 +18,32 @@ from jobcopilot_api.llm.db_logger import DBCallLogger
 from jobcopilot_api.llm.providers.dashscope import DashscopeProvider
 from jobcopilot_api.llm.providers.stub import StubProvider
 from jobcopilot_api.llm.quota import Quota
+from jobcopilot_api.llm.write_buffer import WriteBuffer
 from jobcopilot_api.settings import settings
 
 _quota: Quota | None = None
+_buffer: WriteBuffer | None = None
+
+
+def start_llm_buffer() -> WriteBuffer:
+    global _buffer
+    if _buffer is None:
+        _buffer = WriteBuffer(get_sessionmaker())
+        reset_client()
+    return _buffer
+
+
+def get_llm_buffer() -> WriteBuffer | None:
+    return _buffer
+
+
+async def close_llm() -> None:
+    global _buffer
+    reset_client()
+    if _buffer is not None:
+        await _buffer.close()
+        _buffer = None
+    await close_quota()
 
 
 async def close_quota() -> None:
@@ -49,9 +71,9 @@ def _build_default_client() -> LLMClient:
     if settings.llm_redis_url and _quota is None:
         _quota = Quota()
     sessionmaker = get_sessionmaker()
-    logger: CallLogger = DBCallLogger(sessionmaker=sessionmaker)
+    logger: CallLogger = DBCallLogger(sessionmaker, buffer=_buffer)
     cache_store: CacheStore = (
-        PostgresCacheStore(sessionmaker=sessionmaker)
+        PostgresCacheStore(sessionmaker, _buffer)
         if settings.llm_cache_enabled
         else NoopCacheStore()
     )

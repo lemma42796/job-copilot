@@ -1,4 +1,4 @@
-"""RabbitMQ 只传 job_id，任务参数和状态保存在 PostgreSQL。"""
+"""任务队列只传 job_id，任务参数和状态保存在 PostgreSQL。"""
 
 from __future__ import annotations
 
@@ -52,8 +52,8 @@ def _ensure_signed_table_integers() -> None:
         encode.table_integer = signed_integer
 
 
-def _queue_arguments() -> Arguments:
-    if settings.rabbitmq_queue_type == "classic":
+def _queue_arguments(*, quorum: bool = False) -> Arguments:
+    if not quorum and settings.rabbitmq_queue_type == "classic":
         return None
     _ensure_signed_table_integers()
     # 避免在重复断线后由 broker 直接丢弃消息。业务异常另有有限重试和死信处理。
@@ -63,7 +63,8 @@ def _queue_arguments() -> Arguments:
 class _Link:
     """连接失效后从下一个节点开始。消费和发布各自持有连接。"""
 
-    def __init__(self, url: str, name: str) -> None:
+    def __init__(self, url: str, name: str, *, quorum: bool = False) -> None:
+        self.quorum = quorum
         primary = make_url(url)
         if settings.rabbitmq_fallback_hosts and "heartbeat" not in primary.query:
             primary = primary.update_query(heartbeat="5")
@@ -87,7 +88,7 @@ class _Link:
                     async with asyncio.timeout(2 if len(self.urls) > 1 else BROKER_TIMEOUT_S):
                         connection = await aio_pika.connect(url)
                         channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
-                        args = _queue_arguments()
+                        args = _queue_arguments(quorum=self.quorum)
                         await channel.declare_queue(f"{self.name}.dead", durable=True, arguments=args)
                         queue = await channel.declare_queue(self.name, durable=True, arguments=args)
                 except asyncio.CancelledError:
@@ -114,12 +115,11 @@ class _Link:
         await _close(connection)
 
 
-class RabbitMQJobQueue:
-    def __init__(self, url: str, name: str, prefetch: int | None = None) -> None:
-        self._prefetch = prefetch or settings.job_worker_concurrency
+class RabbitMQQueue:
+    def __init__(self, url: str, name: str, *, quorum: bool = False) -> None:
         self._name = name
-        self._publisher = _Link(url, name)
-        self._consumer = _Link(url, name)
+        self._publisher = _Link(url, name, quorum=quorum)
+        self._consumer = _Link(url, name, quorum=quorum)
 
     async def _send(self, message: aio_pika.Message, routing_key: str) -> None:
         queue = None
@@ -132,13 +132,22 @@ class RabbitMQJobQueue:
                 if not isinstance(confirmed, Basic.Ack):
                     raise ConnectionError("publisher confirmation missing")
         except (Exception, asyncio.CancelledError) as exc:
-            # 结果不确定时由数据库补发，不能在这里盲目重投。
+            # 确认超时也可能已经投递，由调用方处理幂等。
             if queue is not None:
                 await self._publisher.close(queue)
             task = asyncio.current_task()
             if isinstance(exc, asyncio.CancelledError) and (task is None or task.cancelling()):
                 raise
             raise PublishFailed(type(exc).__name__) from exc
+
+    async def close(self) -> None:
+        await asyncio.gather(self._consumer.close(), self._publisher.close())
+
+
+class RabbitMQJobQueue(RabbitMQQueue):
+    def __init__(self, url: str, name: str, prefetch: int | None = None) -> None:
+        super().__init__(url, name)
+        self._prefetch = prefetch or settings.job_worker_concurrency
 
     async def publish(self, job_id: int) -> None:
         await self._send(aio_pika.Message(
@@ -221,6 +230,3 @@ class RabbitMQJobQueue:
                 logger.warning("job_dead_lettered", reason=reason)
         except Exception:
             logger.exception("queue_message_processing_error", delivery_tag=message.delivery_tag)
-
-    async def close(self) -> None:
-        await asyncio.gather(self._consumer.close(), self._publisher.close())

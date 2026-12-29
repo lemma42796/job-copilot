@@ -450,3 +450,60 @@ async def test_shortfall_preserves_other_hold_until_topup(funded_user, sessionma
     async with sessionmaker_.begin() as db:
         account = await get_balance(db, funded_user)
         assert (account.balance_cny, account.frozen_cny, account.total_spent_cny) == (Decimal("0.6"), 0, Decimal("0.5"))
+
+
+@pytest.mark.integration
+async def test_buffer_concurrent_hits_and_lost_commit_ack(sessionmaker_, monkeypatch):
+    import asyncio
+
+    from jobcopilot_api.llm.cache_store import PostgresCacheStore
+    from jobcopilot_api.llm.write_buffer import WriteBuffer
+    from jobcopilot_api.models.llm_call import LlmCall
+
+    writers = [WriteBuffer(sessionmaker_) for _ in range(2)]
+    stores = [PostgresCacheStore(sessionmaker_, writer) for writer in writers]
+    key = "b" * 64
+    await stores[0].put(
+        cache_key=key, model="stub", feature="test", prompt_version_id=None,
+        request={}, response={"content": "ok"},
+    )
+    from unittest.mock import AsyncMock, Mock
+
+    from jobcopilot_api.infra.queue import PublishFailed
+
+    messages = []
+
+    async def capture(message, routing_key):
+        messages.append(Mock(body=message.body, message_id=message.message_id,
+                             channel=Mock(is_closed=False), ack=AsyncMock()))
+        if len(messages) == 1:
+            # 消息已送达但生产端未收到确认，同一个事件同步补写。
+            raise PublishFailed("lost publisher confirmation")
+
+    for writer in writers:
+        monkeypatch.setattr(writer, "_send", capture)
+
+    async def run(store, writer):
+        for _ in range(3):
+            result = await store.get(key)
+            assert result is not None and result.content == "ok"
+            await writer.record(LlmCall(
+                feature="test", model="stub", tier="none", thinking_mode=False,
+                tokens_in=0, tokens_out=0, cached_tokens=0, cache_creation_input_tokens=0,
+                cost_cny=0, latency_ms=1, success=True, cached=True, metadata_json={},
+            ))
+
+    await asyncio.gather(*(run(s, w) for s, w in zip(stores, writers, strict=True)))
+    assert len(messages) == 12
+    await asyncio.gather(writers[0]._flush(messages[:5]), writers[1]._flush(messages[5:]))
+    for message in messages:
+        message.ack.assert_awaited_once()
+    # 提交后 ACK 丢失，重投时更换消费者、重新分批，且同批有重复项。
+    await writers[1]._flush(messages[::-1] + messages[:1])
+    for writer in writers:
+        await writer.close()
+    async with sessionmaker_() as db:
+        assert await db.scalar(sa.text(
+            "SELECT hit_count FROM llm_response_cache WHERE cache_key=:key"
+        ), {"key": key}) == 6
+        assert await db.scalar(sa.text("SELECT count(*) FROM llm_calls WHERE cached")) == 6

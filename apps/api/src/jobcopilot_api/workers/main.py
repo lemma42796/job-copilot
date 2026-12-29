@@ -9,7 +9,7 @@ import structlog
 
 from jobcopilot_api.infra import telemetry
 from jobcopilot_api.infra.logging import setup_logging
-from jobcopilot_api.infra.llm import close_quota
+from jobcopilot_api.infra.llm import close_llm, start_llm_buffer
 from jobcopilot_api.infra.project_live_preview import close as close_live_preview
 from jobcopilot_api.services.model_billing import recover_forever
 from jobcopilot_api.settings import settings
@@ -23,6 +23,7 @@ async def _amain() -> None:
     if "llm_max_concurrency" not in settings.model_fields_set:
         settings.llm_max_concurrency = settings.job_worker_concurrency
     setup_logging()
+    buffer = start_llm_buffer()
     stop_telemetry = telemetry.start("worker")
     stop = asyncio.Event()
 
@@ -39,6 +40,7 @@ async def _amain() -> None:
         llm_max_concurrency=settings.llm_max_concurrency,
     )
     tasks = [
+        asyncio.create_task(buffer.consume(), name="llm_writes"),
         asyncio.create_task(recover_forever(stop), name="billing_recovery"),
         asyncio.create_task(project_index.run_forever(stop), name="project_index"),
         asyncio.create_task(project_chat.run_forever(stop), name="project_chat"),
@@ -51,7 +53,7 @@ async def _amain() -> None:
 
     if stop_telemetry:
         stop_telemetry()
-    await close_quota()
+    await close_llm()
     await close_live_preview()
     logger.info("worker_process_stopped")
 

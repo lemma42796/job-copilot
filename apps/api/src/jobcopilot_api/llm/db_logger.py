@@ -6,13 +6,18 @@ import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from jobcopilot_api.llm.client import LLMResult
+from jobcopilot_api.llm.write_buffer import WriteBuffer
 from jobcopilot_api.models.llm_call import LlmCall
 
 log = structlog.get_logger(__name__)
 
 
 class DBCallLogger:
-    def __init__(self, sessionmaker: async_sessionmaker[AsyncSession] | None = None) -> None:
+    def __init__(
+        self, sessionmaker: async_sessionmaker[AsyncSession] | None = None,
+        buffer: WriteBuffer | None = None,
+    ) -> None:
+        self._buffer = buffer
         self._sessionmaker = sessionmaker
 
     def _get_sessionmaker(self) -> async_sessionmaker[AsyncSession]:
@@ -24,6 +29,9 @@ class DBCallLogger:
 
     async def log(self, result: LLMResult) -> None:
         try:
+            if self._buffer is not None:
+                await self._buffer.record(_to_record(result))
+                return
             async with self._get_sessionmaker()() as session:
                 record = _to_record(result)
                 session.add(record)

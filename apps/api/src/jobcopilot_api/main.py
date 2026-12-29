@@ -30,7 +30,7 @@ from jobcopilot_api.infra.db import get_sessionmaker  # noqa: E402
 from jobcopilot_api.infra.logging import setup_logging  # noqa: E402
 from jobcopilot_api.infra.project_turn_notifications import close_turn_notifications  # noqa: E402
 from jobcopilot_api.infra.prompts import load_prompt_versions  # noqa: E402
-from jobcopilot_api.infra.llm import close_quota
+from jobcopilot_api.infra.llm import close_llm, start_llm_buffer
 from jobcopilot_api.infra.project_live_preview import close as close_live_preview
 from jobcopilot_api.infra.request_id import RequestIDMiddleware  # noqa: E402
 from jobcopilot_api.routers import auth, health, projects  # noqa: E402
@@ -45,6 +45,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 项目对话、资料索引和计费恢复由独立 Worker 执行。
     # API 多进程 / 多副本后,后台任务挂在 lifespan 里会被每个进程各跑一份,
     # 既重复调用上游也重复扣费。
+    start_llm_buffer()
     stop_telemetry = telemetry.start("api")
     try:
         yield
@@ -53,7 +54,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             stop_telemetry()
         await close_turn_notifications()
         await close_live_preview()
-        await close_quota()
+        await close_llm()
 
 
 def create_app() -> FastAPI:

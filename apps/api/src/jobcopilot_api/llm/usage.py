@@ -32,26 +32,32 @@ async def record_usage(
     metadata: dict | None = None,
 ) -> None:
     try:
+        from jobcopilot_api.infra.llm import get_llm_buffer
+
+        record = LlmCall(
+            user_id=user_id,
+            feature=feature,
+            tier="none",
+            model=model,
+            thinking_mode=False,
+            tokens_in=tokens_in,
+            cached_tokens=0,
+            cache_creation_input_tokens=0,
+            tokens_out=tokens_out,
+            cost_cny=cost_cny,
+            latency_ms=latency_ms,
+            success=success,
+            error_code=error_code,
+            cached=False,
+            metadata_json=metadata or {},
+            related_entity=related_entity,
+            related_id=related_id,
+        )
+        buffer = get_llm_buffer()
+        if buffer is not None:
+            await buffer.record(record)
+            return
         async with get_sessionmaker()() as session:
-            record = LlmCall(
-                user_id=user_id,
-                feature=feature,
-                tier="none",
-                model=model,
-                thinking_mode=False,
-                tokens_in=tokens_in,
-                cached_tokens=0,
-                cache_creation_input_tokens=0,
-                tokens_out=tokens_out,
-                cost_cny=cost_cny,
-                latency_ms=latency_ms,
-                success=success,
-                error_code=error_code,
-                cached=False,
-                metadata_json=metadata or {},
-                related_entity=related_entity,
-                related_id=related_id,
-            )
             session.add(record)
             await session.commit()
     except Exception as exc:

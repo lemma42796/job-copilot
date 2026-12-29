@@ -7,7 +7,7 @@ purpose: 说明项目对话和资料索引的消息投递及故障恢复。
 
 # 项目任务投递与RabbitMQ高可用
 
-项目对话和资料索引各自使用独立队列，由 Worker 从数据库读取待投递记录并发布任务 ID。默认队列名前缀为 `jobcopilot.jobs`，只声明带 `.project-chat`、`.project-index` 后缀的队列和各自的 `.dead` 死信队列。
+项目对话和资料索引各自使用独立队列，由 Worker 从数据库读取待投递记录并发布任务 ID。默认队列名前缀为 `jobcopilot.jobs`，任务队列后缀为 `.project-chat` 和 `.project-index`，各有 `.dead` 死信队列。[非计费日志与缓存统计](模型请求计费与对账.md#非计费日志与缓存统计)使用独立的仲裁队列和消费连接。
 
 项目岗位说明接口仍使用 `/api/projects/{project_id}/jobs`，与历史任务无关。
 

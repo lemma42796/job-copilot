@@ -23,6 +23,8 @@ import structlog
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from jobcopilot_api.llm.write_buffer import WriteBuffer
+
 log = structlog.get_logger(__name__)
 
 
@@ -79,13 +81,15 @@ class NoopCacheStore:
 
 _GET_SQL = text(
     """
-    UPDATE llm_response_cache
-       SET hit_count = hit_count + 1,
-           last_hit_at = now()
-     WHERE cache_key = :cache_key
-     RETURNING response, model
+    SELECT response, model FROM llm_response_cache WHERE cache_key = :cache_key
     """
 )
+
+_GET_AND_COUNT_SQL = text("""
+    UPDATE llm_response_cache
+    SET hit_count = hit_count + 1, last_hit_at = greatest(last_hit_at, now())
+    WHERE cache_key = :cache_key RETURNING response, model
+""")
 
 _PUT_SQL = text(
     """
@@ -102,31 +106,35 @@ _PUT_SQL = text(
 class PostgresCacheStore:
     """Postgres 实现。
 
-    `get` 用单条 `UPDATE ... RETURNING` 同时读 response 和 推 hit_count /
-    last_hit_at — 比"先 SELECT 再 UPDATE"省一往返,且并发命中下计数无丢
-    失风险(同行原子 UPDATE)。
+    服务进程只读响应，命中统计交给共享缓冲区。
 
     `put` 走 `INSERT ... ON CONFLICT DO NOTHING`:并发 miss(两个调用同
     时算出同 key)各自 PUT 一次,后到的不覆盖先到的;两条 response 在同
     key 下应该等价(同 prompt → 同 LLM 决策),保留首条 OK。
     """
 
-    def __init__(self, sessionmaker: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self, sessionmaker: async_sessionmaker[AsyncSession], buffer: WriteBuffer | None = None
+    ) -> None:
+        self._buffer = buffer
         self._sessionmaker = sessionmaker
 
     async def get(self, cache_key: str) -> CachedResponse | None:
         try:
             async with self._sessionmaker() as session:
-                row = (
-                    await session.execute(_GET_SQL, {"cache_key": cache_key})
-                ).first()
-                await session.commit()
+                # 独立脚本没有后台写入器，保留同步统计。
+                stmt = _GET_SQL if self._buffer is not None else _GET_AND_COUNT_SQL
+                row = (await session.execute(stmt, {"cache_key": cache_key})).first()
+                if self._buffer is None:
+                    await session.commit()
         except Exception as exc:
             log.warning("llm_cache_get_failed", cache_key=cache_key, error=str(exc))
             return None
 
         if row is None:
             return None
+        if self._buffer is not None:
+            await self._buffer.hit(cache_key)
         response = row[0]
         model = row[1]
         return CachedResponse(

@@ -142,3 +142,31 @@ async def test_reconnect_preserves_inflight_task_and_limits_concurrency(monkeypa
         consumer.cancel()
         await asyncio.gather(consumer, return_exceptions=True)
         await queue.close()
+
+
+async def test_llm_queue_retries_until_commit_before_ack(monkeypatch):
+    from jobcopilot_api.llm.write_buffer import WriteBuffer
+
+    monkeypatch.setattr(broker.settings, "rabbitmq_queue_type", "classic")
+    connection, channel = node()
+    monkeypatch.setattr(broker.aio_pika, "connect", AsyncMock(return_value=connection))
+    writer = WriteBuffer(Mock())
+    await writer.hit("a" * 64)
+    assert channel.declare_queue.await_args.kwargs["arguments"]["x-queue-type"] == "quorum"
+    sent = channel.default_exchange.publish.await_args.args[0]
+    assert sent.delivery_mode == broker.aio_pika.DeliveryMode.PERSISTENT
+    received = Mock(body=sent.body, message_id=sent.message_id, channel=channel, ack=AsyncMock())
+    attempts = []
+
+    async def write(events):
+        received.ack.assert_not_awaited()
+        attempts.append(events)
+        if len(attempts) < 5:
+            raise ConnectionError("failover")
+
+    monkeypatch.setattr(writer, "_write", write)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    await writer._flush([received])
+    assert attempts == [attempts[0]] * 5
+    received.ack.assert_awaited_once()
+    await writer.close()

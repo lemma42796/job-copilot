@@ -43,6 +43,8 @@ EXPECTED_TABLES = {
     "resume_analyses",
     # 沿用层(0006 + 0015)
     "llm_calls",
+    "llm_write_offsets",
+    "llm_write_events",
     "prompt_versions",
     "llm_response_cache",
 }
