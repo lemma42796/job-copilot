@@ -1,0 +1,116 @@
+# Local development only. Keep Patroni and etcd off the application network.
+x-etcd-env: &etcd-env
+  ETCD_DATA_DIR: /etcd-data
+  ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+  ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+  ETCD_INITIAL_CLUSTER: etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+  ETCD_INITIAL_CLUSTER_TOKEN: jobcopilot-pg
+  ETCD_AUTO_COMPACTION_RETENTION: 1h
+
+x-etcd: &etcd
+  image: gcr.io/etcd-development/etcd:v3.6.5
+  entrypoint: ["/usr/local/bin/etcd"]
+  restart: unless-stopped
+  networks: [pg-ha]
+
+x-patroni: &patroni
+  build:
+    context: ./docker/postgres
+    target: patroni
+  restart: unless-stopped
+  stop_grace_period: 60s
+  networks: [pg-ha]
+  depends_on: [etcd1, etcd2, etcd3]
+
+x-proxy: &proxy
+  build:
+    context: ./docker/postgres
+    target: proxy
+  restart: unless-stopped
+  networks: [default, pg-ha]
+  depends_on: [pg1, pg2, pg3]
+  environment:
+    PGHOST: 127.0.0.1
+    PGUSER: jobcopilot
+    PGDATABASE: jobcopilot
+    PGPASSWORD: jobcopilot
+  healthcheck:
+    test: ["CMD", "/opt/ready.sh"]
+    interval: 5s
+    timeout: 4s
+    retries: 36
+
+x-client: &client
+  environment:
+    JOBCOPILOT_DATABASE_URL: "postgresql+asyncpg://jobcopilot:jobcopilot@/jobcopilot?host=postgres:5432&host=pgbackup:5432"
+  depends_on:
+    pgbackup:
+      condition: service_started
+
+services:
+  etcd1:
+    <<: *etcd
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: etcd1
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd1:2379
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd1:2380
+    volumes: [etcd1-data:/etcd-data]
+
+  etcd2:
+    <<: *etcd
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: etcd2
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd2:2379
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd2:2380
+    volumes: [etcd2-data:/etcd-data]
+
+  etcd3:
+    <<: *etcd
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: etcd3
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd3:2379
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd3:2380
+    volumes: [etcd3-data:/etcd-data]
+
+  pg1:
+    <<: *patroni
+    hostname: pg1
+    volumes: [pg1-data:/var/lib/postgresql/data]
+
+  pg2:
+    <<: *patroni
+    hostname: pg2
+    volumes: [pg2-data:/var/lib/postgresql/data]
+
+  pg3:
+    <<: *patroni
+    hostname: pg3
+    volumes: [pg3-data:/var/lib/postgresql/data]
+
+  # Replace the entire single-node definition, including its image and volume.
+  postgres: !override
+    <<: *proxy
+    ports: ["127.0.0.1:${JOBCOPILOT_PG_HA_PORT:-5432}:5432"]
+
+  pgbackup:
+    <<: *proxy
+
+  api:
+    <<: *client
+  worker:
+    <<: *client
+
+networks:
+  pg-ha:
+    internal: true
+
+volumes:
+  etcd1-data:
+  etcd2-data:
+  etcd3-data:
+  pg1-data:
+  pg2-data:
+  pg3-data:
