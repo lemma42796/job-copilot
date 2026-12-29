@@ -14,7 +14,6 @@ Thumbs.db
 .env
 .env.local
 .env.*.local
-!.env.example
 
 # Local dogfood fixtures (test resumes / JDs)
 fixtures/

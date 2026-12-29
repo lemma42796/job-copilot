@@ -1,6 +1,6 @@
 # jobcopilot-api
 
-FastAPI backend. See [系统架构与模块边界](../../docs/系统架构与模块边界.md) for architecture.
+FastAPI backend. See [the project overview](../../README.md) for architecture.
 
 ## Local dev
 

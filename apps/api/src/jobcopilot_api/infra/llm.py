@@ -59,7 +59,7 @@ _client: LLMClient | None = None
 
 def _build_default_provider() -> Provider:
     # P8 压测:JOBCOPILOT_LLM_PROVIDER=stub 时上游换为固定延迟 / 固定并发
-    # 上限的假实现,零真实调用零真实余额(docs/TASKS.md「压测 stub provider」)。
+    # 上限的假实现,零真实调用零真实余额。
     if settings.llm_provider == "stub":
         return StubProvider()
     return DashscopeProvider(api_key=settings.dashscope_api_key)

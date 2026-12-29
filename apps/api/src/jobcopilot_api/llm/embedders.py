@@ -123,7 +123,7 @@ def _hash_to_unit_vector(text: str, dim: int) -> list[float]:
 
 
 class DummyEmbedder:
-    """Hash-based embedder for tests + offline runs(STATUS.md S8 已锁规则)。"""
+    """Hash-based embedder for tests + offline runs."""
 
     def __init__(
         self,
