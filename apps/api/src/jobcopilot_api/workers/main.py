@@ -1,4 +1,4 @@
-"""独立进程运行异步任务、项目向量索引和任务超期回收。"""
+"""独立进程运行项目对话、资料索引和计费恢复。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from jobcopilot_api.infra.llm import close_quota
 from jobcopilot_api.infra.project_live_preview import close as close_live_preview
 from jobcopilot_api.services.model_billing import recover_forever
 from jobcopilot_api.settings import settings
-from jobcopilot_api.workers import job_worker, project_chat, project_index
+from jobcopilot_api.workers import project_chat, project_index
 
 logger = structlog.get_logger(__name__)
 
@@ -40,10 +40,8 @@ async def _amain() -> None:
     )
     tasks = [
         asyncio.create_task(recover_forever(stop), name="billing_recovery"),
-        asyncio.create_task(job_worker.run_forever(stop), name="job_worker"),
         asyncio.create_task(project_index.run_forever(stop), name="project_index"),
         asyncio.create_task(project_chat.run_forever(stop), name="project_chat"),
-        asyncio.create_task(job_worker.reap_forever(stop), name="job_reaper"),
     ]
     await stop.wait()
     logger.info("worker_process_stopping")

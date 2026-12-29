@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
+from pamqp import decode, encode
 from pamqp.commands import Basic
 
 from jobcopilot_api.infra import queue as broker
@@ -13,6 +14,17 @@ def configure(monkeypatch):
     monkeypatch.setattr(broker.settings, "rabbitmq_queue_type", "quorum")
     monkeypatch.setattr(broker.settings, "rabbitmq_fallback_hosts", ["b", "c"])
     monkeypatch.setattr(broker.settings, "job_poll_interval_s", 0.001)
+
+
+def test_quorum_arguments_round_trip():
+    args = broker._queue_arguments()
+    assert args is not None
+    payload = encode.field_table(args)
+    size, decoded = decode.field_table(payload)
+    assert size == len(payload)
+    assert decoded == args
+    assert decoded["x-delivery-limit"] == -1
+    assert encode.octet(255) == b"\xff"
 
 
 def node():

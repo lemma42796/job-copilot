@@ -107,7 +107,6 @@ class Settings(BaseSettings):
     job_queue_name: str = Field(default="jobcopilot.jobs")
     job_poll_interval_s: float = Field(default=1.0, gt=0)
     job_worker_concurrency: int = Field(default=4, ge=1)
-    job_event_poll_interval_s: float = Field(default=0.5, gt=0)
     job_sse_idle_timeout_s: float = Field(default=900.0, gt=0)
 
     # ---------- P6 减少上游调用 ----------

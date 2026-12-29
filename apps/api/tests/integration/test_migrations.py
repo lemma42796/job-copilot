@@ -25,6 +25,12 @@ ALEMBIC_INI = Path(__file__).resolve().parents[2] / "alembic.ini"
 
 # v2 业务表 + 沿用层(LLM cost / cache / prompt 版本)。M0 alembic 0016 落地。
 EXPECTED_TABLES = {
+    # 0025 重建用户表，旧通用任务下线后仍保留历史表。
+    "users",
+    "jobs",
+    "job_events",
+    "project_turn_runs",
+    "project_index_tasks",
     # v2 笔记 SR 闭环
     "notes",
     "note_chunks",
@@ -108,7 +114,6 @@ def test_migration_upgrade_v2_schema(pg_async_url: str) -> None:
 
             # v1 业务表已 DROP(0016 一波清)
             v1_tables = {
-                "users",
                 "files",
                 "profiles",
                 "profile_chunks",
@@ -179,7 +184,7 @@ def test_migration_upgrade_v2_schema(pg_async_url: str) -> None:
             ).scalar_one_or_none()
             assert uq_exists == 1
 
-            # 0014 沿用:char_ngrams SQL 函数仍在,note_chunks.content_tsv 走它
+            # 0034 退役全文索引，保留 char_ngrams 供降级时重建。
             char_ngrams_exists = conn.execute(
                 sa.text(
                     "SELECT 1 FROM pg_proc WHERE proname='char_ngrams' "
@@ -187,29 +192,25 @@ def test_migration_upgrade_v2_schema(pg_async_url: str) -> None:
                 )
             ).scalar_one_or_none()
             assert char_ngrams_exists == 1
-            content_tsv_def = conn.execute(
-                sa.text(
-                    "SELECT pg_get_expr(adbin, adrelid) AS expr "
-                    "FROM pg_attrdef ad "
-                    "JOIN pg_attribute a ON a.attrelid=ad.adrelid AND a.attnum=ad.adnum "
-                    "WHERE a.attrelid='note_chunks'::regclass "
-                    "  AND a.attname='content_tsv'"
+            assert conn.scalar(sa.text("SELECT to_regclass('ix_note_chunks_content_tsv')")) is None
+            assert not conn.scalar(sa.text("""
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_attribute WHERE attrelid='note_chunks'::regclass
+                    AND attname='content_tsv' AND NOT attisdropped
                 )
-            ).first()
-            assert content_tsv_def is not None
-            assert "char_ngrams" in content_tsv_def.expr.lower()
+            """))
 
-            # notes 软删 partial unique index(同 folder + title 不重)
+            # 0025 起，未删除笔记仅在同一用户的同一目录内限制重名。
             notes_uq = conn.execute(
                 sa.text(
                     "SELECT indexdef FROM pg_indexes "
-                    "WHERE indexname='uq_notes_folder_title'"
+                    "WHERE indexname='uq_notes_user_folder_title'"
                 )
             ).first()
             assert notes_uq is not None
             idxdef = notes_uq.indexdef.lower()
             assert "unique index" in idxdef
-            assert "(folder_path, title)" in idxdef
+            assert "(user_id, folder_path, title)" in idxdef
             assert "where (deleted_at is null)" in idxdef
     finally:
         engine.dispose()

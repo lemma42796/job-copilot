@@ -89,8 +89,8 @@ async def semantic_search(
 
     # 同一账号的入队请求串行做余额预估，避免不同项目同时承诺同一余额。
     await db.execute(text("""
-        SELECT pg_advisory_xact_lock(hashtextextended('project-embedding:' || CAST(:owner AS text), 0))
-    """), args)
+        SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))
+    """), {"lock_key": f"project-embedding:{owner}"})
     task = (await db.execute(text("""
         SELECT id FROM project_index_tasks
         WHERE document_id=:doc AND version=:version

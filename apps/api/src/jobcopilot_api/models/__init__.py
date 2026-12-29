@@ -13,7 +13,7 @@ v2 业务表(M0 alembic 0016 落地,本 __init__.py re-export 保证 alembic env
 P0-P3 并发改造新增:
 - 用户体系:User(所有业务表带 user_id)
 - 余额账本:UserBalance / BalanceTransaction
-- 异步任务:Job / JobEvent
+- 历史任务表:Job / JobEvent
 """
 
 from __future__ import annotations

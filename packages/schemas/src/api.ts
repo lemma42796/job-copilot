@@ -145,57 +145,6 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
-    readonly "/api/jobs/{job_id}": {
-        readonly parameters: {
-            readonly query?: never;
-            readonly header?: never;
-            readonly path?: never;
-            readonly cookie?: never;
-        };
-        /** 查询异步任务状态 */
-        readonly get: operations["get_job_api_jobs__job_id__get"];
-        readonly put?: never;
-        readonly post?: never;
-        readonly delete?: never;
-        readonly options?: never;
-        readonly head?: never;
-        readonly patch?: never;
-        readonly trace?: never;
-    };
-    readonly "/api/jobs/{job_id}/events": {
-        readonly parameters: {
-            readonly query?: never;
-            readonly header?: never;
-            readonly path?: never;
-            readonly cookie?: never;
-        };
-        /** 拉取异步任务事件(非流式) */
-        readonly get: operations["list_job_events_api_jobs__job_id__events_get"];
-        readonly put?: never;
-        readonly post?: never;
-        readonly delete?: never;
-        readonly options?: never;
-        readonly head?: never;
-        readonly patch?: never;
-        readonly trace?: never;
-    };
-    readonly "/api/jobs/{job_id}/stream": {
-        readonly parameters: {
-            readonly query?: never;
-            readonly header?: never;
-            readonly path?: never;
-            readonly cookie?: never;
-        };
-        /** 订阅异步任务进度(SSE) */
-        readonly get: operations["stream_job_events_api_jobs__job_id__stream_get"];
-        readonly put?: never;
-        readonly post?: never;
-        readonly delete?: never;
-        readonly options?: never;
-        readonly head?: never;
-        readonly patch?: never;
-        readonly trace?: never;
-    };
     readonly "/api/projects": {
         readonly parameters: {
             readonly query?: never;
@@ -718,61 +667,6 @@ export interface components {
              */
             readonly updated_at: string;
         };
-        /** JobEventListOut */
-        readonly JobEventListOut: {
-            /** Job Id */
-            readonly job_id: number;
-            /** Status */
-            readonly status: string;
-            /** Events */
-            readonly events: readonly components["schemas"]["JobEventOut"][];
-        };
-        /** JobEventOut */
-        readonly JobEventOut: {
-            /** Seq */
-            readonly seq: number;
-            /** Event */
-            readonly event: string;
-            /** Data */
-            readonly data?: {
-                readonly [key: string]: unknown;
-            };
-            /** Created At */
-            readonly created_at?: string | null;
-        };
-        /** JobOut */
-        readonly JobOut: {
-            /** Id */
-            readonly id: number;
-            /** Kind */
-            readonly kind: string;
-            /**
-             * Status
-             * @enum {string}
-             */
-            readonly status: JobOutStatus;
-            /** Resource Kind */
-            readonly resource_kind?: string | null;
-            /** Resource Id */
-            readonly resource_id?: number | null;
-            /** Result */
-            readonly result?: {
-                readonly [key: string]: unknown;
-            } | null;
-            /** Error Code */
-            readonly error_code?: string | null;
-            /** Error Detail */
-            readonly error_detail?: string | null;
-            /**
-             * Last Seq
-             * @default 0
-             */
-            readonly last_seq: number;
-            /** Created At */
-            readonly created_at?: string | null;
-            /** Finished At */
-            readonly finished_at?: string | null;
-        };
         /** LoginIn */
         readonly LoginIn: {
             /** Email */
@@ -1282,113 +1176,6 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["SpendSummaryOut"];
-                };
-            };
-            /** @description Validation Error */
-            readonly 422: {
-                headers: {
-                    readonly [name: string]: unknown;
-                };
-                content: {
-                    readonly "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    readonly get_job_api_jobs__job_id__get: {
-        readonly parameters: {
-            readonly query?: never;
-            readonly header?: {
-                readonly authorization?: string | null;
-                readonly "x-user-id"?: string | null;
-            };
-            readonly path: {
-                readonly job_id: number;
-            };
-            readonly cookie?: never;
-        };
-        readonly requestBody?: never;
-        readonly responses: {
-            /** @description Successful Response */
-            readonly 200: {
-                headers: {
-                    readonly [name: string]: unknown;
-                };
-                content: {
-                    readonly "application/json": components["schemas"]["JobOut"];
-                };
-            };
-            /** @description Validation Error */
-            readonly 422: {
-                headers: {
-                    readonly [name: string]: unknown;
-                };
-                content: {
-                    readonly "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    readonly list_job_events_api_jobs__job_id__events_get: {
-        readonly parameters: {
-            readonly query?: {
-                readonly after_seq?: number;
-                readonly limit?: number;
-            };
-            readonly header?: {
-                readonly authorization?: string | null;
-                readonly "x-user-id"?: string | null;
-            };
-            readonly path: {
-                readonly job_id: number;
-            };
-            readonly cookie?: never;
-        };
-        readonly requestBody?: never;
-        readonly responses: {
-            /** @description Successful Response */
-            readonly 200: {
-                headers: {
-                    readonly [name: string]: unknown;
-                };
-                content: {
-                    readonly "application/json": components["schemas"]["JobEventListOut"];
-                };
-            };
-            /** @description Validation Error */
-            readonly 422: {
-                headers: {
-                    readonly [name: string]: unknown;
-                };
-                content: {
-                    readonly "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    readonly stream_job_events_api_jobs__job_id__stream_get: {
-        readonly parameters: {
-            readonly query?: {
-                readonly after_seq?: number;
-            };
-            readonly header?: {
-                readonly authorization?: string | null;
-                readonly "x-user-id"?: string | null;
-            };
-            readonly path: {
-                readonly job_id: number;
-            };
-            readonly cookie?: never;
-        };
-        readonly requestBody?: never;
-        readonly responses: {
-            /** @description Successful Response */
-            readonly 200: {
-                headers: {
-                    readonly [name: string]: unknown;
-                };
-                content: {
-                    readonly "application/json": unknown;
                 };
             };
             /** @description Validation Error */
@@ -2542,14 +2329,6 @@ export interface operations {
 export enum PathsApiProjectsProject_idSessionsSession_idTurnsRun_idActionPostParametersPathAction {
     pause = "pause",
     resume = "resume"
-}
-export enum JobOutStatus {
-    queued = "queued",
-    running = "running",
-    succeeded = "succeeded",
-    failed = "failed",
-    insufficient_balance = "insufficient_balance",
-    deadline_exceeded = "deadline_exceeded"
 }
 export enum RunStatusState {
     queued = "queued",

@@ -33,7 +33,7 @@ from jobcopilot_api.infra.prompts import load_prompt_versions  # noqa: E402
 from jobcopilot_api.infra.llm import close_quota
 from jobcopilot_api.infra.project_live_preview import close as close_live_preview
 from jobcopilot_api.infra.request_id import RequestIDMiddleware  # noqa: E402
-from jobcopilot_api.routers import auth, health, jobs, projects  # noqa: E402
+from jobcopilot_api.routers import auth, health, projects  # noqa: E402
 
 
 @asynccontextmanager
@@ -42,8 +42,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # (agent_name, version) on app.state for agents to look up.
     app.state.prompt_versions = await load_prompt_versions(get_sessionmaker())
 
-    # P4:API 进程不再跑任何后台任务。项目索引、job worker、超期回收
-    # 都搬到独立的 worker 容器(`python -m jobcopilot_api.workers.main`)。
+    # 项目对话、资料索引和计费恢复由独立 Worker 执行。
     # API 多进程 / 多副本后,后台任务挂在 lifespan 里会被每个进程各跑一份,
     # 既重复调用上游也重复扣费。
     stop_telemetry = telemetry.start("api")
@@ -88,7 +87,6 @@ def create_app() -> FastAPI:
     # 统一挂 /api。
     app.include_router(health.router, prefix="/v1")
     app.include_router(auth.router, prefix="/api")
-    app.include_router(jobs.router, prefix="/api")
     app.include_router(projects.router, prefix="/api")
 
     return app

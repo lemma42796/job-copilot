@@ -18,7 +18,7 @@ from jobcopilot_api.infra.project_turn_notifications import ensure_turn_listener
 from jobcopilot_api.infra.prompts import LoadedPrompt, render_user
 from jobcopilot_api.llm.tiers import ReasoningEffort, Tier
 from jobcopilot_api.services.billing_service import assert_can_spend
-from jobcopilot_api.services.job_service import assert_queue_has_room
+from jobcopilot_api.services.project_backpressure import assert_queue_has_room
 from jobcopilot_api.settings import settings
 
 TurnState = Literal["queued", "running", "pausing", "paused", "interrupted", "succeeded", "failed"]

@@ -346,10 +346,35 @@ async def test_timeout_requires_reconciliation(funded_user, sessionmaker_):
 
 
 @pytest.mark.integration
+async def test_semantic_search_queues_missing_chunks_once(funded_user, sessionmaker_, monkeypatch):
+    from jobcopilot_api.llm.embedders import StubEmbedder
+    from jobcopilot_api.services import project_vectors
+    from jobcopilot_api.services.project_search import SemanticSearch
+
+    monkeypatch.setattr(project_vectors, "get_embedder", StubEmbedder)
+    async with sessionmaker_() as db:
+        project = await db.scalar(sa.text("""
+            INSERT INTO projects(user_id,name) VALUES (:owner,'index') RETURNING id
+        """), {"owner": funded_user})
+        doc = await db.scalar(sa.text("""
+            INSERT INTO project_documents(project_id,name,content)
+            VALUES (:project,'queue.md','消息确认和补发') RETURNING id
+        """), {"project": project})
+        request = SemanticSearch(name="queue.md", query="消息确认")
+        for _ in range(2):
+            result = await project_vectors.semantic_search(db, project, funded_user, request)
+            assert result["status"] == "indexing"
+        assert await db.scalar(sa.text("""
+            SELECT count(*) FROM project_index_tasks t JOIN project_index_chunks c ON c.task_id=t.id
+            WHERE t.document_id=:doc AND t.state='building' AND NOT t.published
+        """), {"doc": doc}) == 1
+
+
+@pytest.mark.integration
 async def test_project_queue_last_slot(funded_user, sessionmaker_, monkeypatch):
     import asyncio
     from uuid import uuid4
-    from jobcopilot_api.services.job_service import QueueOverloadedError
+    from jobcopilot_api.services.project_backpressure import QueueOverloadedError
     from jobcopilot_api.services.project_sessions import TurnInput, queue_turn
     from jobcopilot_api.settings import settings
 

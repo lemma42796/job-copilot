@@ -18,7 +18,7 @@ def compose(*args):
 
 def topology(probe=None):
     names = {"jobcopilot.jobs" + suffix + dead
-             for suffix in ("", ".project-index", ".project-chat") for dead in ("", ".dead")}
+             for suffix in (".project-index", ".project-chat") for dead in ("", ".dead")}
     if probe:
         names.update([probe, probe + ".dead"])
     expected = {"rabbit@" + node for node in NODES}
@@ -34,6 +34,9 @@ def topology(probe=None):
                  and set(q["members"] or []) == expected and set(q["online"] or []) == expected
                  and q["leader"] in expected
                  and (q["name"] == probe or q["name"].endswith(".dead") or q["consumers"] > 0)}
+        legacy = {"jobcopilot.jobs", "jobcopilot.jobs.dead"}
+        if any(q["name"] in legacy for q in rows):
+            raise RuntimeError("仍存在旧通用队列或其死信队列，请先核对遗留消息并下线旧队列")
         if ready.keys() == names:
             print(json.dumps(ready), flush=True)
             return ready

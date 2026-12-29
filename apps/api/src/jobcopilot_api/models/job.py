@@ -1,4 +1,4 @@
-"""历史通用任务与事件表。保留原有状态和事件序号，支持查询和断线续读。"""
+"""保留历史任务与事件表的 Alembic 元数据。"""
 
 from __future__ import annotations
 
@@ -11,25 +11,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from jobcopilot_api.models.base import Base, IDMixin
 
-QUEUED = "queued"
-RUNNING = "running"
-SUCCEEDED = "succeeded"
-FAILED = "failed"
-INSUFFICIENT_BALANCE = "insufficient_balance"
-DEADLINE_EXCEEDED = "deadline_exceeded"
-
-TERMINAL_JOB_STATUSES: frozenset[str] = frozenset(
-    {SUCCEEDED, FAILED, INSUFFICIENT_BALANCE, DEADLINE_EXCEEDED}
-)
-
-
 class Job(Base, IDMixin):
     __tablename__ = "jobs"
 
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     kind: Mapped[str] = mapped_column(String(40), nullable=False)
     status: Mapped[str] = mapped_column(
-        String(30), nullable=False, server_default=QUEUED
+        String(30), nullable=False, server_default="queued"
     )
 
     dedupe_key: Mapped[str | None] = mapped_column(String(200))

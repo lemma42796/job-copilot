@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import struct
 from collections.abc import Awaitable, Callable
+from functools import cache
 
 import aio_pika
 import structlog
 from aio_pika.abc import AbstractConnection, AbstractIncomingMessage, AbstractQueue
 from aio_pika.connection import make_url
+from pamqp import encode
 from pamqp.commands import Basic
 from pamqp.common import Arguments
 
@@ -17,10 +20,6 @@ from jobcopilot_api.settings import settings
 logger = structlog.get_logger(__name__)
 
 BROKER_TIMEOUT_S = 5.0
-
-
-class DeadLetter(Exception):
-    """不能安全重试的任务。"""
 
 
 class PublishFailed(ConnectionError):
@@ -37,9 +36,26 @@ async def _close(connection: AbstractConnection | None) -> None:
         logger.warning("rabbitmq_close_failed", error_type=type(exc).__name__)
 
 
+@cache
+def _ensure_signed_table_integers() -> None:
+    # aiormq 锁定的 pamqp 3.3.0 把 AMQP 有符号 byte 交给无符号 octet 编码。
+    # 仅在复现缺陷时修正字段表的小负数，协议中的普通 octet 仍按无符号编码。
+    original = encode.table_integer
+    try:
+        original(-1)
+    except struct.error:
+        def signed_integer(value: int) -> bytes:
+            if -128 <= value < 0:
+                return b"s" + encode.short_int(value)
+            return original(value)
+
+        encode.table_integer = signed_integer
+
+
 def _queue_arguments() -> Arguments:
     if settings.rabbitmq_queue_type == "classic":
         return None
+    _ensure_signed_table_integers()
     # 避免在重复断线后由 broker 直接丢弃消息。业务异常另有有限重试和死信处理。
     return {"x-queue-type": "quorum", "x-quorum-initial-group-size": 3, "x-delivery-limit": -1}
 
@@ -189,9 +205,6 @@ class RabbitMQJobQueue:
                         try:
                             await handle(job_id, message.redelivered or attempt > 0)
                             return
-                        except DeadLetter as exc:
-                            reason = str(exc)
-                            break
                         except Exception as exc:
                             logger.exception("job_delivery_failed", job_id=job_id, attempt=attempt + 1)
                             reason = type(exc).__name__
