@@ -11,7 +11,6 @@ from jobcopilot_api.infra import telemetry
 from jobcopilot_api.infra.logging import setup_logging
 from jobcopilot_api.infra.llm import close_quota
 from jobcopilot_api.infra.project_live_preview import close as close_live_preview
-from jobcopilot_api.infra.queue import close_queue
 from jobcopilot_api.services.model_billing import recover_forever
 from jobcopilot_api.settings import settings
 from jobcopilot_api.workers import job_worker, project_chat, project_index
@@ -55,7 +54,6 @@ async def _amain() -> None:
     if stop_telemetry:
         stop_telemetry()
     await close_quota()
-    await close_queue()
     await close_live_preview()
     logger.info("worker_process_stopped")
 

@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -9,9 +10,11 @@ import { Worker } from 'node:worker_threads';
 import { readSseFrames } from '../apps/web/src/lib/sse-frames.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+const rabbitHA = process.env.PROJECT_CHAT_RABBITMQ_HA === '1';
 const composeArgs = [
-  'compose', '-p', 'jobcopilot-project-chat-loadtest',
+  'compose', '-p', rabbitHA ? 'jobcopilot-rabbit-ha-loadtest' : 'jobcopilot-project-chat-loadtest',
   '-f', 'docker-compose.yml', '-f', 'loadtest/project_chat.compose.yml',
+  ...(rabbitHA ? ['-f', 'docker/rabbitmq.compose.yml'] : []),
 ];
 const api = 'http://127.0.0.1:18000/api';
 const web = 'http://localhost:13000';
@@ -21,8 +24,9 @@ const fixtureKeyword = 'queue-fixture-token';
 const activeStates = new Set(['queued', 'running', 'pausing']);
 const terminalStates = new Set(['succeeded', 'failed', 'paused', 'interrupted']);
 
-const help = `用法：node loadtest/project_chat.mjs <up|run|probe|down> [参数]
+const help = `用法：node loadtest/project_chat.mjs <up|run|probe|rabbit-bench|down> [参数]
   up      构建并启动独立 Compose 环境，执行 Alembic 迁移
+          PROJECT_CHAT_RABBITMQ_HA=1 使用独立的三节点仲裁队列环境，up/run/down 均须设置
           PROJECT_CHAT_APIS 默认 2，PROJECT_CHAT_WORKERS 默认 4，PROJECT_CHAT_STUB_LATENCY_S 默认 2 秒
           PROJECT_CHAT_WORKER_CONCURRENCY 默认 200（兼容旧变量 PROJECT_CHAT_PREFETCH）
           Worker 的模型与 stub 并发默认跟随此值，可用 PROJECT_CHAT_MODEL_CONCURRENCY
@@ -42,6 +46,7 @@ const help = `用法：node loadtest/project_chat.mjs <up|run|probe|down> [参�
           --max-failure-rate 0.01   失败、漏发及缺少证据的比例上限
           --max-lag-ms 100          负载发生器允许的最大发送迟到时间
           --max-in-flight 4096      负载发生器允许的最大在途任务数
+  rabbit-bench  串行发布 1000 条探针消息，统计发布确认延迟与吞吐
   probe   创建独立浏览器探针账号并打印登录信息和测试消息
   down    清理专用环境和专用数据卷`;
 
@@ -88,8 +93,13 @@ function sql(query, vars = {}) {
 
 function startStack() {
   const env = { ...process.env, PROJECT_CHAT_LOCAL_AUTH_SECRET: randomUUID() + randomUUID() };
+  if (rabbitHA) {
+    env.JOBCOPILOT_RABBITMQ_USER = 'jobcopilot';
+    env.JOBCOPILOT_RABBITMQ_PASSWORD = 'jobcopilot';
+  }
   const live = { env, live: true, timeout: 900000 };
-  compose(['up', '-d', '--wait', '--wait-timeout', '120', 'postgres', 'rabbitmq'], live);
+  compose(['up', '-d', '--wait', '--wait-timeout', '180', 'postgres', 'rabbitmq',
+    ...(rabbitHA ? ['rabbitmq-2', 'rabbitmq-3'] : [])], live);
   compose(['build', 'api', 'worker'], live);
   compose(['run', '--rm', '--no-deps', '-w', '/app/apps/api', 'api', 'alembic', 'upgrade', 'head'], live);
   compose(['up', '-d', '--wait', '--wait-timeout', '180', 'nginx', 'api', 'worker'], live);
@@ -101,7 +111,7 @@ import json
 from jobcopilot_api.settings import settings
 
 keys = """env llm_provider stub_project_chat_loadtest llm_cache_enabled llm_max_concurrency
-          stub_latency_s stub_max_concurrency job_worker_concurrency job_queue_name
+          stub_latency_s stub_max_concurrency job_worker_concurrency job_queue_name rabbitmq_queue_type
           job_poll_interval_s job_sse_idle_timeout_s db_pool_size db_max_overflow""".split()
 print(json.dumps({key: getattr(settings, key) for key in keys}))
 `;
@@ -205,14 +215,19 @@ WITH runs AS (
          OR e.data#>>'{arguments,name}'=:'file'))) AS steps,
   min(e.created_at) FILTER (WHERE e.kind='queued') AS queued_at,
   min(e.created_at) FILTER (WHERE e.kind='running') AS started_at,
+  count(*) FILTER (WHERE e.kind='running') AS claims,
+  count(*) FILTER (WHERE e.kind='assistant_message') AS replies,
   min(e.created_at) FILTER (WHERE e.kind IN ('succeeded','failed','paused','interrupted')) AS terminal_at
   FROM project_session_events e JOIN runs r ON r.id=e.run_id
-  WHERE e.kind IN ('model_result','tool_started','tool_result','queued','running',
+  WHERE e.kind IN ('model_result','tool_started','tool_result','queued','running','assistant_message',
                    'succeeded','failed','paused','interrupted')
   GROUP BY e.run_id
 ), calls AS (
-  SELECT trace_id, count(*) AS total, count(*) FILTER (WHERE success AND NOT cached) AS uncached
-  FROM llm_calls WHERE related_entity='project' AND related_id=:project AND feature='project_chat'
+  SELECT trace_id, count(*) AS total, count(*) FILTER (WHERE success AND NOT cached) AS uncached,
+    count(*) FILTER (WHERE (l.billing_status='charged' AND l.cost_cny>0 AND b.amount_cny=-l.cost_cny)
+      OR (l.billing_status='released' AND l.cost_cny=0 AND b.id IS NULL)) AS settled
+  FROM llm_calls l LEFT JOIN balance_transactions b ON b.llm_call_id=l.id
+  WHERE l.related_entity='project' AND l.related_id=:project AND l.feature='project_chat'
   GROUP BY trace_id
 )
 SELECT coalesce(json_agg(json_build_object(
@@ -222,7 +237,7 @@ SELECT coalesce(json_agg(json_build_object(
   'queue_exit_at_ms', extract(epoch FROM least(o.started_at, o.terminal_at)) * 1000,
   'verified', coalesce(r.published AND r.state='succeeded' AND o.steps=:'expected'::jsonb
     AND o.started_at >= o.queued_at
-    AND c.total=5 AND c.uncached=5, false)
+    AND o.claims=1 AND o.replies=1 AND c.total=5 AND c.uncached=5 AND c.settled=5, false)
 )), '[]'::json)
 FROM runs r LEFT JOIN observed o ON o.run_id=r.id
 LEFT JOIN calls c ON c.trace_id=replace(r.turn_id::text, '-', '');`, {
@@ -575,12 +590,16 @@ async function main() {
   });
   if (values.help || !positionals.length) return console.log(help);
   const [command, ...extra] = positionals;
-  if (extra.length || !['up', 'run', 'probe', 'down'].includes(command)
+  if (extra.length || !['up', 'run', 'probe', 'rabbit-bench', 'down'].includes(command)
       || (command !== 'run' && Object.keys(values).length)) {
     throw new Error('参数无效，使用 --help 查看用法');
   }
   if (command === 'up') return startStack();
   if (command === 'down') return compose(['down', '--volumes'], { live: true, timeout: 120000 });
+  if (command === 'rabbit-bench') {
+    const input = readFileSync(new URL('./rabbitmq_probe.py', import.meta.url));
+    return console.log(compose(['exec', '-T', 'api', 'python', '-u', '-', 'bench'], { input, timeout: 120000 }));
+  }
   if (command === 'probe') {
     stackSettings();
     const { email, password, project } = await createFixture();

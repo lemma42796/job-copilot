@@ -1,16 +1,4 @@
-"""异步任务与任务事件(P3)。
-
-在线 POST 接口只写 `jobs` 一行然后返回 202;LLM 全流程在 worker 侧执行,
-进度写 `job_events`。SSE 订阅接口只读 `job_events`,按 `seq` 递增拉取,
-断线重连时带上已收到的 `seq` 就能补齐断开期间的事件。
-
-`status` 取值见 `JOB_STATUS_VALUES`。`insufficient_balance` 是独立终态:
-余额中途耗尽导致就地中止,已产生的结果保留,前端据此提示充值而不是报错。
-
-`dedupe_key` 承担幂等:worker 重启后重复消费同一 job_id 不得重复调用
-LLM 或重复扣费,领取动作是 `UPDATE jobs SET status='running' WHERE id=:id
-AND status='queued'` 的条件写,只有一个消费者能成功。
-"""
+"""历史通用任务与事件表。保留原有状态和事件序号，支持查询和断线续读。"""
 
 from __future__ import annotations
 
@@ -30,14 +18,6 @@ FAILED = "failed"
 INSUFFICIENT_BALANCE = "insufficient_balance"
 DEADLINE_EXCEEDED = "deadline_exceeded"
 
-JOB_STATUS_VALUES: tuple[str, ...] = (
-    QUEUED,
-    RUNNING,
-    SUCCEEDED,
-    FAILED,
-    INSUFFICIENT_BALANCE,
-    DEADLINE_EXCEEDED,
-)
 TERMINAL_JOB_STATUSES: frozenset[str] = frozenset(
     {SUCCEEDED, FAILED, INSUFFICIENT_BALANCE, DEADLINE_EXCEEDED}
 )
@@ -73,7 +53,7 @@ class Job(Base, IDMixin):
         Integer, nullable=False, server_default="0"
     )
     last_seq: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
-    """已写入的最大 job_events.seq,worker 侧单调递增。"""
+    """已写入的最大 job_events.seq。"""
 
     deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

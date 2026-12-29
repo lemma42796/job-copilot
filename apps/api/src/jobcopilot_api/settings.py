@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -101,10 +102,11 @@ class Settings(BaseSettings):
     # ---------- P3 / P4 任务与队列 ----------
 
     rabbitmq_url: str = Field(default="amqp://jobcopilot:jobcopilot@127.0.0.1:5672/", min_length=1)
+    rabbitmq_fallback_hosts: list[str] = Field(default_factory=list)
+    rabbitmq_queue_type: Literal["classic", "quorum"] = "classic"
     job_queue_name: str = Field(default="jobcopilot.jobs")
     job_poll_interval_s: float = Field(default=1.0, gt=0)
     job_worker_concurrency: int = Field(default=4, ge=1)
-    job_default_deadline_s: int = Field(default=900, ge=30)
     job_event_poll_interval_s: float = Field(default=0.5, gt=0)
     job_sse_idle_timeout_s: float = Field(default=900.0, gt=0)
 

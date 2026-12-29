@@ -1,0 +1,63 @@
+# 仅用于本机隔离网络。使用独立数据卷，保留旧卷供回退。
+x-rabbit-node: &rabbit-node
+  image: rabbitmq:4.2
+  restart: unless-stopped
+  environment:
+    RABBITMQ_ERLANG_COOKIE: ${JOBCOPILOT_RABBITMQ_COOKIE:-jobcopilotlocalclusteronly}
+    RABBITMQ_DEFAULT_USER: ${JOBCOPILOT_RABBITMQ_USER:-jobcopilot}
+    RABBITMQ_DEFAULT_PASS: ${JOBCOPILOT_RABBITMQ_PASSWORD:-jobcopilot}
+  healthcheck:
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+    interval: 5s
+    timeout: 8s
+    retries: 24
+
+x-rabbit-client: &rabbit-client
+  environment:
+    JOBCOPILOT_RABBITMQ_QUEUE_TYPE: quorum
+    JOBCOPILOT_RABBITMQ_FALLBACK_HOSTS: '["rabbitmq-2","rabbitmq-3"]'
+  depends_on:
+    rabbitmq-2:
+      condition: service_healthy
+    rabbitmq-3:
+      condition: service_healthy
+
+services:
+  rabbitmq:
+    <<: *rabbit-node
+    ports: !reset []
+    volumes: !override
+      - rabbitmq-ha-1:/var/lib/rabbitmq
+      - ./docker/rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/30-cluster.conf:ro
+    # 只在首次建队列前等齐三个节点，避免实际副本数小于声明值。
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          rabbitmq-diagnostics -q check_running &&
+          (test -f /var/lib/rabbitmq/.formed ||
+          (rabbitmqctl -q await_online_nodes 3 --timeout 4 && touch /var/lib/rabbitmq/.formed))
+      interval: 5s
+      timeout: 12s
+      retries: 24
+  rabbitmq-2:
+    <<: *rabbit-node
+    hostname: rabbitmq-2
+    volumes:
+      - rabbitmq-ha-2:/var/lib/rabbitmq
+      - ./docker/rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/30-cluster.conf:ro
+  rabbitmq-3:
+    <<: *rabbit-node
+    hostname: rabbitmq-3
+    volumes:
+      - rabbitmq-ha-3:/var/lib/rabbitmq
+      - ./docker/rabbitmq/cluster.conf:/etc/rabbitmq/conf.d/30-cluster.conf:ro
+  api:
+    <<: *rabbit-client
+  worker:
+    <<: *rabbit-client
+
+volumes:
+  rabbitmq-ha-1:
+  rabbitmq-ha-2:
+  rabbitmq-ha-3:

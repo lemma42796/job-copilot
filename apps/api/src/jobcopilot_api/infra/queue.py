@@ -7,8 +7,10 @@ from collections.abc import Awaitable, Callable
 
 import aio_pika
 import structlog
-from aio_pika.abc import AbstractIncomingMessage, AbstractRobustQueue
+from aio_pika.abc import AbstractConnection, AbstractIncomingMessage, AbstractQueue
 from aio_pika.connection import make_url
+from pamqp.commands import Basic
+from pamqp.common import Arguments
 
 from jobcopilot_api.settings import settings
 
@@ -21,53 +23,155 @@ class DeadLetter(Exception):
     """不能安全重试的任务。"""
 
 
+class PublishFailed(ConnectionError):
+    """本次发布没有收到成功确认，调用方保留待投递状态。"""
+
+
+async def _close(connection: AbstractConnection | None) -> None:
+    if connection is None:
+        return
+    try:
+        async with asyncio.timeout(1):
+            await connection.close()
+    except Exception as exc:
+        logger.warning("rabbitmq_close_failed", error_type=type(exc).__name__)
+
+
+def _queue_arguments() -> Arguments:
+    if settings.rabbitmq_queue_type == "classic":
+        return None
+    # 避免在重复断线后由 broker 直接丢弃消息。业务异常另有有限重试和死信处理。
+    return {"x-queue-type": "quorum", "x-quorum-initial-group-size": 3, "x-delivery-limit": -1}
+
+
+class _Link:
+    """连接失效后从下一个节点开始。消费和发布各自持有连接。"""
+
+    def __init__(self, url: str, name: str) -> None:
+        primary = make_url(url)
+        if settings.rabbitmq_fallback_hosts and "heartbeat" not in primary.query:
+            primary = primary.update_query(heartbeat="5")
+        self.urls = [primary, *(primary.with_host(host) for host in settings.rabbitmq_fallback_hosts)]
+        self.name = name
+        self.next_node = 0
+        self.lock = asyncio.Lock()
+        self.connection: AbstractConnection | None = None
+        self.queue: AbstractQueue | None = None
+
+    async def get(self) -> AbstractQueue:
+        async with self.lock:
+            if self.queue is not None and not self.queue.channel.is_closed:
+                return self.queue
+            await self.close()
+            for attempt in range(len(self.urls)):
+                url = self.urls[self.next_node]
+                self.next_node = (self.next_node + 1) % len(self.urls)
+                connection = None
+                try:
+                    async with asyncio.timeout(2 if len(self.urls) > 1 else BROKER_TIMEOUT_S):
+                        connection = await aio_pika.connect(url)
+                        channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
+                        args = _queue_arguments()
+                        await channel.declare_queue(f"{self.name}.dead", durable=True, arguments=args)
+                        queue = await channel.declare_queue(self.name, durable=True, arguments=args)
+                except asyncio.CancelledError:
+                    await _close(connection)
+                    raise
+                except Exception as exc:
+                    await _close(connection)
+                    logger.warning("rabbitmq_node_unavailable", node=url.host, queue=self.name,
+                                   error_type=type(exc).__name__)
+                    if attempt == len(self.urls) - 1:
+                        raise
+                    continue
+                self.connection, self.queue = connection, queue
+                logger.info("rabbitmq_connected", node=url.host, queue=self.name)
+                return queue
+            raise ConnectionError("no RabbitMQ endpoints")
+
+    async def close(self, expected: AbstractQueue | None = None) -> None:
+        # 旧发布失败时，不能关闭其他协程刚建好的连接。
+        if expected is not None and self.queue is not expected:
+            return
+        connection = self.connection
+        self.connection = self.queue = None
+        await _close(connection)
+
+
 class RabbitMQJobQueue:
     def __init__(self, url: str, name: str, prefetch: int | None = None) -> None:
-        self._prefetch = prefetch
-        self._url = url
+        self._prefetch = prefetch or settings.job_worker_concurrency
         self._name = name
-        self._lock = asyncio.Lock()
-        self._connection: aio_pika.RobustConnection | None = None
-        self._queue: AbstractRobustQueue | None = None
+        self._publisher = _Link(url, name)
+        self._consumer = _Link(url, name)
 
-    async def _connect(self) -> AbstractRobustQueue:
-        async with self._lock:
-            if self._queue is not None:
-                return self._queue
-
-            connection = aio_pika.RobustConnection(make_url(self._url))
-            try:
-                await connection.connect(timeout=BROKER_TIMEOUT_S)
-                channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
-                await channel.declare_queue(f"{self._name}.dead", durable=True)
-                queue = await channel.declare_queue(self._name, durable=True)
-            except BaseException:
-                await connection.close()
+    async def _send(self, message: aio_pika.Message, routing_key: str) -> None:
+        queue = None
+        try:
+            async with asyncio.timeout(BROKER_TIMEOUT_S):
+                queue = await self._publisher.get()
+                confirmed = await queue.channel.default_exchange.publish(
+                    message, routing_key=routing_key, mandatory=True,
+                )
+                if not isinstance(confirmed, Basic.Ack):
+                    raise ConnectionError("publisher confirmation missing")
+        except (Exception, asyncio.CancelledError) as exc:
+            # 结果不确定时由数据库补发，不能在这里盲目重投。
+            if queue is not None:
+                await self._publisher.close(queue)
+            task = asyncio.current_task()
+            if isinstance(exc, asyncio.CancelledError) and (task is None or task.cancelling()):
                 raise
-            self._connection = connection
-            self._queue = queue
-            return queue
+            raise PublishFailed(type(exc).__name__) from exc
 
     async def publish(self, job_id: int) -> None:
-        async with asyncio.timeout(BROKER_TIMEOUT_S):
-            queue = await self._connect()
-            await queue.channel.default_exchange.publish(
-                aio_pika.Message(
-                    body=str(job_id).encode("ascii"),
-                    delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-                ),
-                routing_key=queue.name,
-                mandatory=True,
-            )
+        await self._send(aio_pika.Message(
+            body=str(job_id).encode("ascii"), delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+        ), self._name)
+
+    async def run_dispatch(
+        self,
+        dispatch: Callable[[RabbitMQJobQueue, asyncio.Event], Awaitable[None]],
+        stop: asyncio.Event,
+    ) -> None:
+        """发布事务已回滚后再轮询，避免断线连带取消正在执行的任务。"""
+        while not stop.is_set():
+            try:
+                await dispatch(self, stop)
+            except PublishFailed as exc:
+                logger.warning("rabbitmq_dispatch_pending", queue=self._name, error_type=str(exc))
+                await asyncio.sleep(settings.job_poll_interval_s)
 
     async def consume(self, handle: Callable[[int, bool], Awaitable[None]]) -> None:
-        async with asyncio.timeout(BROKER_TIMEOUT_S):
-            queue = await self._connect()
-            await queue.channel.set_qos(prefetch_count=self._prefetch or settings.job_worker_concurrency)
+        # 断线时旧任务继续运行。新连接和旧任务共享并发上限。
+        slots = asyncio.Semaphore(self._prefetch)
 
-        async with queue.iterator() as messages, asyncio.TaskGroup() as tasks:
-            async for message in messages:
-                tasks.create_task(self._process(message, handle))
+        async def process(message: AbstractIncomingMessage) -> None:
+            try:
+                await self._process(message, handle)
+            finally:
+                slots.release()
+
+        async with asyncio.TaskGroup() as tasks:
+            while True:
+                try:
+                    queue = await self._consumer.get()
+                    await queue.channel.set_qos(prefetch_count=self._prefetch, timeout=BROKER_TIMEOUT_S)
+                    async with queue.iterator() as messages:
+                        async for message in messages:
+                            await slots.acquire()
+                            tasks.create_task(process(message))
+                except (Exception, asyncio.CancelledError) as exc:
+                    # 连接中断可能取消底层 AMQP Future。只向外传播任务本身的取消。
+                    task = asyncio.current_task()
+                    if isinstance(exc, asyncio.CancelledError) and (task is None or task.cancelling()):
+                        raise
+                    logger.warning(
+                        "rabbitmq_consumer_disconnected", queue=self._name, error_type=type(exc).__name__
+                    )
+                finally:
+                    await self._consumer.close()
+                await asyncio.sleep(settings.job_poll_interval_s)
 
     async def _process(
         self, message: AbstractIncomingMessage, handle: Callable[[int, bool], Awaitable[None]]
@@ -95,39 +199,15 @@ class RabbitMQJobQueue:
                                 await asyncio.sleep(2**attempt)
 
                 # 先确认死信持久投递，再由上下文确认原消息。
-                queue = await self._connect()
-                await queue.channel.default_exchange.publish(
+                await self._send(
                     aio_pika.Message(body=message.body,
                                      headers={"failure": reason},
                                      delivery_mode=aio_pika.DeliveryMode.PERSISTENT),
-                    routing_key=f"{self._name}.dead", mandatory=True,
-                    timeout=BROKER_TIMEOUT_S,
+                    routing_key=f"{self._name}.dead",
                 )
                 logger.warning("job_dead_lettered", reason=reason)
         except Exception:
             logger.exception("queue_message_processing_error", delivery_tag=message.delivery_tag)
 
     async def close(self) -> None:
-        async with self._lock:
-            if self._connection is not None:
-                await self._connection.close()
-                self._connection = None
-                self._queue = None
-
-
-_queue: RabbitMQJobQueue | None = None
-
-
-def get_queue() -> RabbitMQJobQueue:
-    global _queue
-    url = settings.rabbitmq_url.strip()
-    if _queue is None:
-        _queue = RabbitMQJobQueue(url, settings.job_queue_name)
-    return _queue
-
-
-async def close_queue() -> None:
-    global _queue
-    if _queue is not None:
-        await _queue.close()
-        _queue = None
+        await asyncio.gather(self._consumer.close(), self._publisher.close())

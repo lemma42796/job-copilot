@@ -1,13 +1,4 @@
-"""异步任务进度接口(P3)。
-
-这两个端点是**只读**的:它们不调用 LLM、不写业务表,只查 `jobs` /
-`job_events`。真正的执行在 worker 进程里。
-
-- `GET /api/jobs/{id}` —— 一次性查终态,给不想开 SSE 的调用方(轮询、
-  页面刷新后补状态)。
-- `GET /api/jobs/{id}/events` —— SSE 订阅。带 `after_seq` 从断点续读,
-  所以断线重连不丢事件。
-"""
+"""查询历史通用任务。/events 分页读取事件，/stream 通过 SSE 续读。"""
 
 from __future__ import annotations
 

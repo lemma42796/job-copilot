@@ -90,7 +90,7 @@ async def run_forever(stop: asyncio.Event) -> None:
         while not stop.is_set():
             try:
                 async with asyncio.TaskGroup() as group:
-                    group.create_task(dispatch(queue, stop))
+                    group.create_task(queue.run_dispatch(dispatch, stop))
                     group.create_task(queue.consume(handle))
             except Exception:
                 log.exception("project index queue disconnected")

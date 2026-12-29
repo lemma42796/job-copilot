@@ -32,7 +32,6 @@ from jobcopilot_api.infra.project_turn_notifications import close_turn_notificat
 from jobcopilot_api.infra.prompts import load_prompt_versions  # noqa: E402
 from jobcopilot_api.infra.llm import close_quota
 from jobcopilot_api.infra.project_live_preview import close as close_live_preview
-from jobcopilot_api.infra.queue import close_queue  # noqa: E402
 from jobcopilot_api.infra.request_id import RequestIDMiddleware  # noqa: E402
 from jobcopilot_api.routers import auth, health, jobs, projects  # noqa: E402
 
@@ -56,7 +55,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await close_turn_notifications()
         await close_live_preview()
         await close_quota()
-        await close_queue()
 
 
 def create_app() -> FastAPI:

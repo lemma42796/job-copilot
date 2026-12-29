@@ -34,9 +34,6 @@ export default function (data) {
     const endpoints = [
       '/auth/me',
       '/billing/balance',
-      '/notes/tree',
-      '/jds?limit=20',
-      '/jd-analyses?limit=20',
     ];
     for (const path of endpoints) {
       const res = http.get(api(path), { headers, tags: { name: path } });

@@ -162,7 +162,7 @@ async def run_forever(stop: asyncio.Event) -> None:
                     await handle(run_id, prompts, text_pool)
 
                 async with asyncio.TaskGroup() as group:
-                    group.create_task(dispatch(queue, stop))
+                    group.create_task(queue.run_dispatch(dispatch, stop))
                     group.create_task(queue.consume(consume))
             except Exception:
                 log.exception("project_chat_worker_disconnected")
