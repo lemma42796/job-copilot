@@ -31,7 +31,7 @@ rabbit_compare
 .venv/bin/python loadtest/rabbitmq_ha.py
 ```
 
-可直接从 HA 组开始做故障演练，但没有基线不能下性能结论。两组均重复三轮 `rabbit_compare`，比较各指标的中位数。保存标准输出和错误日志，报告按[评测规范](../../评测规范与组件索引.md)归档。只在不再需要对应环境数据时用同一环境变量执行 `node loadtest/project_chat.mjs down`，该命令会删除该压测项目的数据卷。
+可直接从 HA 组开始做故障演练，但没有基线不能下性能结论。基线组和 HA 组各执行一次 `rabbit_compare`，直接比较本轮指标。保存标准输出和错误日志，报告按[评测规范](../../评测规范与组件索引.md)归档。只在不再需要对应环境数据时用同一环境变量执行 `node loadtest/project_chat.mjs down`，该命令会删除该压测项目的数据卷。
 
 ## 性能对照
 

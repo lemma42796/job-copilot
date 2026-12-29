@@ -1,0 +1,40 @@
+services:
+  baseline:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: jobcopilot
+      POSTGRES_PASSWORD: jobcopilot
+    volumes: [./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro]
+    healthcheck: {test: ["CMD", "pg_isready", "-U", "jobcopilot"], interval: 3s, retries: 30}
+    command: ["postgres", "-c", "max_connections=300"]
+  probe:
+    image: jobcopilot-api
+    entrypoint: ["sleep", "7200"]
+    healthcheck: {disable: true}
+    environment:
+      PYTHONPATH: /app/apps/api/src
+      JOBCOPILOT_DATABASE_URL: "postgresql+asyncpg://jobcopilot:jobcopilot@/jobcopilot?host=postgres:5432&host=pgbackup:5432"
+      JOBCOPILOT_RABBITMQ_URL: "amqp://jobcopilot:jobcopilot@broker:5672/"
+    networks: [default, pg-ha]
+    volumes:
+      - ./loadtest/batch_commit.py:/lab.py:ro
+      - ./apps/api:/app/apps/api:ro
+  pg1:
+    image: jcpgwal-pg1
+  pg2:
+    image: jcpgwal-pg2
+  pg3:
+    image: jcpgwal-pg3
+  postgres:
+    ports: !reset []
+    image: jcpgwal-postgres
+  pgbackup:
+    image: jcpgwal-pgbackup
+  api: {image: jobcopilot-api}
+  worker: {image: jobcopilot-api}
+  broker:
+    healthcheck: {test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"], interval: 5s, timeout: 10s, retries: 24}
+    image: rabbitmq:4.2
+    environment:
+      RABBITMQ_DEFAULT_USER: jobcopilot
+      RABBITMQ_DEFAULT_PASS: jobcopilot
