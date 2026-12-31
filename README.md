@@ -1,6 +1,6 @@
 # JobCopilot
 
-**简体中文** · [English](README.en.md) · [MIT](LICENSE)
+**简体中文** · [English](README.en.md) · [AGPL-3.0-only](LICENSE)
 
 本地优先的 AI 求职准备工作台。结合目标岗位、简历和 Markdown 笔记制定复习计划，逐题模拟面试，引用实际回答给出评分和复习建议。
 
@@ -52,3 +52,9 @@ docker compose up -d
 ```
 
 打开[工作台](http://localhost:3000/login)注册并新建项目，在「项目资料」中添加岗位、简历和笔记，发送「开始模拟面试」。
+
+## 许可证
+
+Copyright (c) 2026 lemma42796
+
+JobCopilot 采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（仅限第 3 版）。

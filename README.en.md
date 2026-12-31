@@ -1,6 +1,6 @@
 # JobCopilot
 
-[简体中文](README.md) · **English** · [MIT](LICENSE)
+[简体中文](README.md) · **English** · [AGPL-3.0-only](LICENSE)
 
 A local-first AI workspace for technical interview prep. Build a study plan from job descriptions, your resume, and Markdown notes. Practice one question at a time and get scores and study suggestions backed by quotes from your answers.
 
@@ -53,3 +53,9 @@ docker compose up -d
 ```
 
 [Register](http://localhost:3000/login) and create a project. Add a role, resume, and notes under **项目资料** (Project materials), then send **开始模拟面试** (Start a mock interview).
+
+## License
+
+Copyright (c) 2026 lemma42796
+
+JobCopilot is licensed under the [GNU Affero General Public License, version 3 only](LICENSE).

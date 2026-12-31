@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "description": "JobCopilot — AI 求职助手(monorepo root)",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "engines": {
     "node": ">=20",
     "pnpm": ">=9"

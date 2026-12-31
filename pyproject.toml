@@ -4,7 +4,7 @@ version = "0.0.1"
 description = "JobCopilot — AI 求职副驾(workspace root)"
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "MIT" }
+license = "AGPL-3.0-only"
 
 [tool.uv.workspace]
 members = ["apps/api"]
