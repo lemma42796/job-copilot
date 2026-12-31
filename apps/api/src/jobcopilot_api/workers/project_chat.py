@@ -13,7 +13,7 @@ from jobcopilot_api.infra.project_text_pool import ProjectTextPool
 from jobcopilot_api.infra.prompts import load_prompt_versions
 from jobcopilot_api.infra.queue import RabbitMQJobQueue
 from jobcopilot_api.llm.errors import LLMAuthError, LLMSchemaInvalidError
-from jobcopilot_api.services import project_agent, project_interview
+from jobcopilot_api.services import project_agent
 from jobcopilot_api.services.project_sessions import TurnInput, add_event, rows
 from jobcopilot_api.services.project_turn import RunStopped, TurnRun
 from jobcopilot_api.settings import settings
@@ -105,15 +105,11 @@ async def execute(run: TurnRun, row: dict, prompts, text_pool: ProjectTextPool, 
             await run.ready(db)
             payload = TurnInput.model_validate(row["payload"])
             run.chat_model = payload.model
-            if payload.mode == "auto":
-                payload = await project_interview.resolve_mode(db, run, payload,
-                                                               prompts[("project_chat", "v1.2.1")])
-            if payload.mode in ("start", "answer", "finish"):
-                messages = await project_interview.conduct(db, run, payload, prompts[("project_chat", "v1.2.2")])
-            else:
-                messages = await project_agent.respond(db, run, payload.content, payload.mode,
-                    prompts[("project_chat", "v1.7.0")], reasoning_effort=payload.reasoning_effort,
-                    images=payload.images, text_pool=text_pool)
+            # 兼容旧客户端的显式模式，只作为提示，不限制后续对话。
+            messages = await project_agent.respond(
+                db, run, payload.content, prompts[("project_chat", "v2.0.0")],
+                hint=payload.mode if payload.mode not in ("auto", "chat") else None,
+                reasoning_effort=payload.reasoning_effort, images=payload.images, text_pool=text_pool)
             # 回复、项目记忆和回合终态在同一事务中提交。
             assistant = messages[-1]
             await add_event(db, run.session_id, "assistant_message",

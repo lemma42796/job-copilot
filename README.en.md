@@ -36,6 +36,8 @@ flowchart TD
 For a fresh install, use Docker Compose v2 and a [DashScope API key](https://bailian.console.aliyun.com/). By default, JobCopilot sends relevant project content to DashScope for model inference. Set `JOBCOPILOT_DEEPSEEK_API_KEY` to enable DeepSeek V4.1 Flash in project chat. Selecting it sends the relevant project content, history and images to DeepSeek for generation. Embeddings and reranking still use DashScope.
 
 > **Upgrading an existing installation**
+When upgrading from `0041`, build the images and run migration `0042` before starting the new services. This allows new messages after a pause in the same session.
+
 > Migration `0039` permanently drops `jobs` and `job_events`. Back up the database, retire clients of the legacy jobs API, stop legacy producers, drain the queues with the old workers, archive dead letters, then stop those workers before migrating.
 
 ```bash
@@ -55,7 +57,7 @@ docker compose up -d
 
 For routine startup, run `./start.sh` from the project root. Use `./start.sh --build` to rebuild after code changes. On macOS it reads `JobCopilot.JOBCOPILOT_DASHSCOPE_API_KEY`, optional `JobCopilot.DEEPSEEK_API_KEY` and the optional pair `JobCopilot.JOBCOPILOT_LANGFUSE_PUBLIC_KEY` and `JobCopilot.JOBCOPILOT_LANGFUSE_SECRET_KEY` from the current user's login keychain. For an environment configured solely through `.env`, run `docker compose up -d` directly.
 
-[Register](http://localhost:3000/login) and create a project. Add a role, resume, and notes under **项目资料** (Project materials), then send **开始模拟面试** (Start a mock interview).
+[Register](http://localhost:3000/login) and create a project. Start chatting immediately. Roles, resumes and notes are optional. **上传到项目** in chat saves text from PDF, DOCX, TXT or Markdown files to the project and inserts the file name in the draft.
 
 ## License
 

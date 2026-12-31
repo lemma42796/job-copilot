@@ -65,7 +65,6 @@ const indexLabels = {
 };
 type IndexStatus = { version: number; index_state: keyof typeof indexLabels };
 type Document = Item & IndexStatus & { content: string };
-type SourcesStatus = { resume_id: number | null; targets: unknown[]; has_notes: boolean };
 const field = 'rounded-apple border border-border px-3 py-2';
 const button = 'rounded-lg bg-accent px-3 py-2 text-white disabled:opacity-50';
 const panel = 'space-y-3 rounded-apple border border-border p-4';
@@ -162,8 +161,6 @@ function Workspace({ project, session, picker, onNewSession, onSessionStarted }:
   const [generation, refresh] = useState(0);
   const sessionPath = session ? base + '/sessions/' + session.id : undefined;
   const [sourcesGeneration, refreshSources] = useState(0);
-  const sources = useResource<SourcesStatus>(base + '/sources', sourcesGeneration);
-  const sourcesReady = sources.data?.resume_id != null && sources.data.targets.length > 0 && sources.data.has_notes;
   const sourcesSaved = () => refreshSources(n => n + 1);
   const [selected, select] = useState<number>();
   const [uploading, setUploading] = useState(false);
@@ -177,6 +174,15 @@ function Workspace({ project, session, picker, onNewSession, onSessionStarted }:
     refreshSources(n => n + 1);
     void jsonFetch<Item[]>(base + '/documents').then(setDocuments).catch(err => setError(String(err)));
   }, [base, setDocuments]);
+
+  async function uploadReference(file: File) {
+    const body = new FormData();
+    body.append('file', file);
+    const saved = await jsonFetch<Item>(base + '/documents/upload', { method: 'POST', body });
+    docs.setData(items => [...(items ?? []), saved]);
+    sourcesSaved();
+    return saved.name;
+  }
 
   async function upload(file: File) {
     setUploading(true);
@@ -209,9 +215,9 @@ function Workspace({ project, session, picker, onNewSession, onSessionStarted }:
         <FolderOpen size={17} />项目资料
       </button>
     </header>
-    {(error || docs.error || sources.error) &&
-      <p role="alert" className="px-5 text-sm text-danger">{error || docs.error || sources.error}</p>}
-    <ProjectChat key={sessionPath ?? 'new'} sessionsPath={base + '/sessions'} path={sessionPath} sourcesReady={sourcesReady}
+    {(error || docs.error) &&
+      <p role="alert" className="px-5 text-sm text-danger">{error || docs.error}</p>}
+    <ProjectChat key={sessionPath ?? 'new'} sessionsPath={base + '/sessions'} path={sessionPath} onUpload={uploadReference}
       picker={picker}
       onSessionStarted={onSessionStarted} onTurnFinished={onTurnFinished} onTurnOpen={setTurnOpen} />
     {drawer === 'log' && sessionPath && <SessionLog key={sessionPath} path={sessionPath} onClose={() => setDrawer(undefined)} />}

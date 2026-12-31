@@ -64,8 +64,8 @@ async def summarize(db, run, source: str) -> str:
         source = "\n".join(summaries)
 
 
-async def session_history(db, run, *, interview_id=None):
-    scope = str(interview_id) if interview_id else "session"
+async def session_history(db, run):
+    scope = "session"
     previous = await rows(db, """SELECT data->'result' AS summary FROM project_session_events
         WHERE session_id=:id AND kind='history_summary' AND data->'result'->>'scope'=:scope
         ORDER BY id DESC LIMIT 1""", id=run.session_id, scope=scope)
@@ -76,8 +76,8 @@ async def session_history(db, run, *, interview_id=None):
         FROM project_messages m LEFT JOIN project_turn_runs r
             ON r.turn_id=m.turn_id AND r.session_id=m.session_id AND m.role='user'
         LEFT JOIN project_session_events e ON e.run_id=r.id AND e.step_key='image_reading'
-        WHERE m.session_id=:id AND m.id>:through AND (CAST(:interview AS uuid) IS NULL OR m.interview_id=:interview)
-        ORDER BY m.id""", id=run.session_id, through=cursor["through"], interview=interview_id)
+        WHERE m.session_id=:id AND m.id>:through
+        ORDER BY m.id""", id=run.session_id, through=cursor["through"])
     if size(encode(items)) + size(cursor["text"]) > INPUT_LIMIT - RECENT_LIMIT:
         old, items = recent_split(items)
         if old:
@@ -109,7 +109,7 @@ async def fit_prompt(db, run, prompt, context):
                 earlier[key] = old
 
     # 未改变界面的资料和日志。模型正文太大时，把附带的原始资料换成摘要。
-    for key in ("source_text", "jobs", "requirements", "memory", "sources"):
+    for key in ("files", "jobs", "sources", "unfinished_request"):
         if size(prompt.system) + size(render(working)) <= INPUT_LIMIT - SUMMARY_LIMIT * 2:
             break
         if key in working:

@@ -216,6 +216,23 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/projects/{project_id}/documents/upload": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Upload Document */
+        readonly post: operations["upload_document_api_projects__project_id__documents_upload_post"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/projects/{project_id}/legacy-notes": {
         readonly parameters: {
             readonly query?: never;
@@ -615,6 +632,11 @@ export interface components {
              * Format: date-time
              */
             readonly created_at: string;
+        };
+        /** Body_upload_document_api_projects__project_id__documents_upload_post */
+        readonly Body_upload_document_api_projects__project_id__documents_upload_post: {
+            /** File */
+            readonly file: string;
         };
         /** Body_upload_resume_file_api_projects__project_id__resumes_upload_post */
         readonly Body_upload_resume_file_api_projects__project_id__resumes_upload_post: {
@@ -1448,6 +1470,44 @@ export interface operations {
         readonly responses: {
             /** @description Successful Response */
             readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            readonly 422: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    readonly upload_document_api_projects__project_id__documents_upload_post: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: {
+                readonly authorization?: string | null;
+                readonly "x-user-id"?: string | null;
+            };
+            readonly path: {
+                readonly project_id: number;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "multipart/form-data": components["schemas"]["Body_upload_document_api_projects__project_id__documents_upload_post"];
+            };
+        };
+        readonly responses: {
+            /** @description Successful Response */
+            readonly 201: {
                 headers: {
                     readonly [name: string]: unknown;
                 };

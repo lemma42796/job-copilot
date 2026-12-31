@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Check, CircleAlert, LoaderCircle, Mic, Paperclip, Play, Square, X } from 'lucide-react';
+import { ArrowUp, Check, CircleAlert, FileUp, LoaderCircle, Mic, Paperclip, Play, Square, X } from 'lucide-react';
 import { ModelPicker, turnSelection, type Picker } from './model-picker';
 import { API_BASE_URL, authHeaders, jsonFetch } from '@/lib/api';
 import { streamSse, type SseFrame } from '@/lib/sse';
@@ -11,7 +11,6 @@ type SessionView = components['schemas']['SessionView'];
 type Run = components['schemas']['RunStatus'];
 type SessionEvent = components['schemas']['SessionEvent'];
 export type SessionItem = components['schemas']['SessionItem'];
-type Mode = 'auto' | 'chat' | 'plan' | 'resume';
 type TurnOutput = { summary: string; reply: string };
 type ToolStatus = { tool?: string | null; tool_state?: 'running' | 'completed' | 'failed' | 'indexing' | null };
 type TurnPosition = { lease: string; seq: number; message_id: string };
@@ -24,9 +23,9 @@ const imageTypes = ['image/png', 'image/jpeg', 'image/webp'];
 const megabyte = 1024 * 1024;
 
 const chatActions = [
-  { label: '简历分析', mode: 'resume', content: '请结合当前目标岗位分析我的简历。' },
-  { label: '备考咨询', mode: 'chat', content: '请结合我的岗位、简历和笔记，告诉我备考时应该优先关注哪些问题。' },
-  { label: '制定复习计划', mode: 'plan', content: '请根据当前岗位、简历和项目笔记，制定或更新复习计划。' },
+  { label: '简历分析', content: '请帮我分析简历。如果还没有简历，可以先告诉我怎么准备。' },
+  { label: '备考咨询', content: '请帮我梳理面试备考的重点。' },
+  { label: '制定复习计划', content: '请帮我制定或更新复习计划。' },
 ] as const;
 
 const composerAction = 'flex h-10 shrink-0 items-center justify-center rounded-full bg-accent text-white enabled:hover:bg-accent-hover disabled:opacity-40';
@@ -35,8 +34,8 @@ const statusLabels: Record<Run['state'], string> = {
   queued: '等待执行…',
   running: '正在生成回复…',
   pausing: '正在保存当前步骤…',
-  paused: '已暂停，点击「继续」或告诉我是否要接着完成。',
-  interrupted: '本轮执行中断，可发送“继续”恢复本轮，或新开会话重试。',
+  paused: '已暂停。点「继续」恢复原任务，发送新消息将结束本轮。',
+  interrupted: '本轮中断。点「继续」恢复原任务，发送新消息将结束本轮。',
   succeeded: '',
   failed: '本轮执行失败。',
 };
@@ -168,7 +167,7 @@ function speechRecognition() {
   return browser.SpeechRecognition ?? browser.webkitSpeechRecognition;
 }
 
-function VoiceResume({ onResume }: { onResume: (transcript: string) => void }) {
+function VoiceInput({ onTranscript }: { onTranscript: (transcript: string) => void }) {
   const [available, setAvailable] = useState(false);
   const [listening, setListening] = useState(false);
   const [error, setError] = useState('');
@@ -192,34 +191,34 @@ function VoiceResume({ onResume }: { onResume: (transcript: string) => void }) {
     instance.lang = 'zh-CN';
     instance.onresult = event => {
       const transcript = event.results[0]?.[0]?.transcript ?? '';
-      if (transcript.trim()) onResume(transcript);
+      if (transcript.trim()) onTranscript(transcript);
       else setError('未听清，请再说一次。');
     };
-    instance.onerror = () => setError('语音识别不可用，可以直接输入“继续”。');
+    instance.onerror = () => setError('语音识别不可用，可以直接输入文字。');
     instance.onend = () => { recognition.current = null; setListening(false); };
     try {
       instance.start();
       setListening(true);
     } catch {
       recognition.current = null;
-      setError('无法启动语音识别，可以直接输入“继续”。');
+      setError('无法启动语音识别，可以直接输入文字。');
     }
   }
   if (!available) return null;
   return <>
     {error && <span role="status" className="text-xs text-muted">{error}</span>}
-    <button type="button" className="rounded-full p-2 hover:bg-input" aria-label="语音恢复"
-      title={listening ? '正在听…' : '说出你的恢复请求'} disabled={listening} onClick={listen}>
+    <button type="button" className="rounded-full p-2 hover:bg-input" aria-label="语音输入"
+      title={listening ? '正在听…' : '说出你的消息'} disabled={listening} onClick={listen}>
       <Mic size={18} className={listening ? 'text-danger' : undefined} />
     </button>
   </>;
 }
 
-export function ProjectChat({ path, sessionsPath, sourcesReady, picker,
+export function ProjectChat({ path, sessionsPath, onUpload, picker,
   onSessionStarted, onTurnFinished, onTurnOpen }: {
   path?: string;
   sessionsPath: string;
-  sourcesReady: boolean;
+  onUpload: (file: File) => Promise<string>;
   picker: Picker;
   onSessionStarted: (session: SessionItem, open: boolean) => void;
   onTurnFinished: () => void;
@@ -230,15 +229,16 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, picker,
   const [preview, setPreview] = useState<TurnPreview>();
   const [message, setMessage] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>(NO_ATTACHMENTS);
-  const [readingImages, setReadingImages] = useState(false);
+  const [readingFiles, setReadingFiles] = useState(false);
   const [action, setAction] = useState('');
   const [error, setError] = useState('');
   const [connectionError, setConnectionError] = useState(false);
   const scroll = useRef<HTMLDivElement>(null);
+  const documentInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
   const readingRef = useRef(false);
   const actionRef = useRef(false);
-  const request = useRef<{ content: string; mode: Mode; images: Attachment[]; model: string; effort: string; id: string } | null>(null);
+  const request = useRef<{ content: string; images: Attachment[]; model: string; effort: string; id: string } | null>(null);
   const actionRevision = useRef(0);
   const mounted = useRef(false);
   const current = view?.run;
@@ -248,17 +248,14 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, picker,
   const streamRunId = isActive || state === 'pausing' ? runId : undefined;
   const live = useSmoothPreview(preview?.id === streamRunId ? preview : undefined);
   const showTool = live?.tool && state === 'running' && !action && !connectionError;
-  const isPaused = state === 'paused' || state === 'pausing';
-  const canResume = isPaused || state === 'interrupted';
-  const open = isActive || canResume;
+  const canResume = state === 'paused' || state === 'interrupted';
+  const open = isActive || state === 'pausing';
   const selection = turnSelection(picker, open ? current : null);
-  const showControl = isActive || (isPaused && !message.trim());
-  const latestInterview = view?.messages.filter(item => item.interview_id).at(-1);
-  const interview = latestInterview?.interview_action !== 'finish' ? latestInterview : undefined;
+  const showControl = isActive || (canResume && !message.trim() && !attachments.length);
   const pending = state !== 'succeeded' ? current : undefined;
-  const canAttach = !open && !interview && !action;
+  const canAttach = (!path || Boolean(view)) && !open && !action;
   const ready = !path || Boolean(view);
-  const canSend = ready && (open || picker.available);
+  const canSend = ready && !open && picker.available;
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
@@ -287,10 +284,8 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, picker,
           const submitted = request.current;
           if (submitted && submitted.id === updated.run?.turn_id) {
             request.current = null;
-            if (submitted.mode === 'auto') {
-              setMessage(current => current === submitted.content ? '' : current);
-              setAttachments(current => current === submitted.images ? NO_ATTACHMENTS : current);
-            }
+            setMessage(current => current === submitted.content ? '' : current);
+            setAttachments(current => current === submitted.images ? NO_ATTACHMENTS : current);
             setError('');
           }
           setView(updated);
@@ -398,7 +393,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, picker,
       return;
     }
     readingRef.current = true;
-    setReadingImages(true);
+    setReadingFiles(true);
     try {
       const loaded = await Promise.all(files.map(readImage));
       setAttachments(current => [...current, ...loaded]);
@@ -406,21 +401,36 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, picker,
       setError(String(err));
     } finally {
       readingRef.current = false;
-      setReadingImages(false);
+      setReadingFiles(false);
     }
   }
 
-  async function send(content: string, mode: Mode, images = NO_ATTACHMENTS) {
+  async function uploadReference(file: File) {
+    if (!canAttach || readingRef.current || actionRef.current) return;
+    if (file.size > 10 * megabyte) return setError('资料文件不能超过 10 MB');
+    readingRef.current = true;
+    setReadingFiles(true);
+    setError('');
+    try {
+      const name = await onUpload(file);
+      setMessage(current => [current, '参考项目资料《' + name + '》'].filter(Boolean).join('\n'));
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      readingRef.current = false;
+      setReadingFiles(false);
+    }
+  }
+
+  async function send(content: string, images = NO_ATTACHMENTS) {
     if (!canSend || (!content.trim() && !images.length) || actionRef.current || readingRef.current) return;
-    if (open && (!canResume || images.length || mode !== 'auto')) return;
     if (images.length && !canAttach) return;
-    if (request.current?.content !== content || request.current.mode !== mode || request.current.images !== images ||
+    if (request.current?.content !== content || request.current.images !== images ||
         request.current.model !== selection.model || request.current.effort !== selection.effort) {
-      request.current = { content, mode, images, ...selection, id: crypto.randomUUID() };
+      request.current = { content, images, ...selection, id: crypto.randomUUID() };
     }
     const body = JSON.stringify({
-      content, mode, turn_id: request.current.id, model: selection.model, reasoning_effort: selection.effort,
-      interview_id: interview?.interview_id, reply_to: interview?.id,
+      content, turn_id: request.current.id, model: selection.model, reasoning_effort: selection.effort,
       images: images.map(image => image.uri),
     });
     if (!path) {
@@ -441,10 +451,8 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, picker,
       method: 'POST', body,
     }), () => {
       request.current = null;
-      if (mode === 'auto') {
-        setMessage(current => current === content ? '' : current);
-        setAttachments(current => current === images ? NO_ATTACHMENTS : current);
-      }
+      setMessage(current => current === content ? '' : current);
+      setAttachments(current => current === images ? NO_ATTACHMENTS : current);
     });
   }
 
@@ -484,18 +492,18 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, picker,
       {!open && !picker.available && <p role="status" className="mb-2 text-sm text-muted">所选模型暂不可用，请切换模型。</p>}
       {connectionError && <p role="status" className="mb-2 text-sm text-muted">连接中断，正在重连…</p>}
       {(error || current?.error) && <p role="alert" className="mb-2 text-sm text-danger">{error || current?.error}</p>}
-      {sourcesReady && !interview && !open && <div className="mb-3 space-y-2">
-        <p className="text-sm text-muted">简历、岗位说明和笔记已准备好。想先做什么？</p>
+      {!open && !canResume && !message && !attachments.length && <div className="mb-3 space-y-2">
+        <p className="text-sm text-muted">可以直接开始，岗位、简历和笔记随时补充。</p>
         <div className="flex flex-wrap gap-2">
-          {chatActions.map(item => <button key={item.mode} type="button"
+          {chatActions.map(item => <button key={item.label} type="button"
             className="rounded-lg border border-border px-3 py-2 text-sm disabled:opacity-50"
-            disabled={Boolean(action) || !canSend || readingImages} onClick={() => void send(item.content, item.mode)}>
+            disabled={Boolean(action) || !canSend || readingFiles} onClick={() => void send(item.content)}>
             {item.label}
           </button>)}
         </div>
       </div>}
       <form className="chat-glass flex flex-col gap-2 rounded-apple-lg border border-border p-3 focus-within:border-accent/40"
-        onSubmit={event => { event.preventDefault(); void send(message, 'auto', attachments); }}>
+        onSubmit={event => { event.preventDefault(); void send(message, attachments); }}>
         {attachments.length > 0 && <div className="flex flex-wrap gap-2 px-2">{attachments.map((image, index) =>
           <div className="relative" key={index}>
             <img src={image.uri} alt={image.name || '待发送图片'} className="size-20 rounded-lg border border-border object-cover" />
@@ -504,7 +512,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, picker,
               onClick={() => { setAttachments(current => current.filter((_, i) => i !== index)); setError(''); }}><X size={14} /></button>
           </div>)}</div>}
         <textarea rows={2} aria-label="项目消息"
-          placeholder={canResume ? '告诉我是否要接着完成本轮…' : interview ? '回答面试官…' : '给面试教练发消息…'}
+          placeholder={canResume ? '发送新消息，或点继续恢复原任务…' : '给面试教练发消息…'}
           className="w-full resize-none px-2 py-1 outline-none placeholder:text-muted" value={message}
           maxLength={20000} disabled={isActive || Boolean(action)} onChange={event => setMessage(event.target.value)}
           onPaste={event => {
@@ -517,30 +525,38 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, picker,
           onKeyDown={event => {
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
               event.preventDefault();
-              void send(message, 'auto', attachments);
+              void send(message, attachments);
             }
           }} />
         <div className="relative flex flex-wrap items-center justify-end gap-2 max-sm:gap-1">
           {canAttach && <>
+            <input ref={documentInput} type="file" accept=".pdf,.docx,.txt,.md" hidden onChange={event => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              if (file) void uploadReference(file);
+            }} />
+            <button type="button" className="flex items-center gap-1 rounded-full p-2 text-sm hover:bg-input disabled:opacity-40"
+              title="保存到项目资料并引用（PDF、DOCX、TXT、Markdown）" disabled={readingFiles}
+              onClick={() => documentInput.current?.click()}><FileUp size={18} />上传到项目</button>
             <input ref={imageInput} type="file" accept={imageTypes.join(',')} multiple hidden onChange={event => {
               const files = Array.from(event.target.files ?? []);
               event.target.value = '';
               void addImages(files);
             }} />
             <button type="button" className="mr-auto rounded-full p-2 hover:bg-input disabled:opacity-40"
-              aria-label="添加图片" title="添加图片，也可直接粘贴截图" disabled={readingImages || attachments.length >= 3}
+              aria-label="添加图片" title="添加图片，也可直接粘贴截图" disabled={readingFiles || attachments.length >= 3}
               onClick={() => imageInput.current?.click()}><Paperclip size={19} /></button>
           </>}
           <ModelPicker picker={picker} selection={selection} disabled={open || Boolean(action)} />
-          {canResume && !action && <VoiceResume onResume={text => void send(text, 'auto')} />}
-          {showControl ? <button type="button" aria-label={isPaused ? '继续' : '暂停思考'}
-            title={isPaused ? '继续' : '暂停思考'}
+          {canResume && !action && <VoiceInput onTranscript={text => setMessage(current => current + text)} />}
+          {showControl ? <button type="button" aria-label={canResume ? '继续' : '暂停思考'}
+            title={canResume ? '继续' : '暂停思考'}
             className={composerAction + ' w-10'}
-            disabled={Boolean(action)} onClick={() => control(isPaused ? 'resume' : 'pause')}>
-            {isPaused ? <Play size={16} fill="currentColor" /> : <Square size={14} fill="currentColor" />}
+            disabled={Boolean(action) || readingFiles} onClick={() => control(canResume ? 'resume' : 'pause')}>
+            {canResume ? <Play size={16} fill="currentColor" /> : <Square size={14} fill="currentColor" />}
           </button> : <button type="submit" aria-label="发送" title="发送"
             className={composerAction + ' w-10'}
-            disabled={!canSend || (!message.trim() && !attachments.length) || Boolean(action) || readingImages}><ArrowUp size={20} /></button>}
+            disabled={!canSend || (!message.trim() && !attachments.length) || Boolean(action) || readingFiles}><ArrowUp size={20} /></button>}
         </div>
       </form>
     </div>

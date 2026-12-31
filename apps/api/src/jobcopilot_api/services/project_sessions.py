@@ -12,12 +12,9 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from jobcopilot_api.infra import telemetry
-from jobcopilot_api.infra.llm import get_llm_client
 from jobcopilot_api.infra import project_live_preview
 from jobcopilot_api.infra.project_turn_notifications import ensure_turn_listener, subscribe
-from jobcopilot_api.infra.prompts import LoadedPrompt, render_user
-from jobcopilot_api.llm.tiers import DEEPSEEK, EFFORTS, QWEN, ChatModel, ReasoningEffort, Tier
-from jobcopilot_api.services.billing_service import assert_can_spend
+from jobcopilot_api.llm.tiers import DEEPSEEK, EFFORTS, QWEN, ChatModel, ReasoningEffort
 from jobcopilot_api.services.project_backpressure import assert_queue_has_room
 from jobcopilot_api.settings import settings
 
@@ -60,8 +57,6 @@ class TurnInput(BaseModel):
             raise ValueError("该模型不支持此推理强度")
         if not self.content and not self.images:
             raise ValueError("请输入消息或添加图片")
-        if self.images and (self.interview_id or self.mode in ("start", "answer", "finish")):
-            raise ValueError("请在普通对话中发送图片")
         total = 0
         for image in self.images:
             header, _, encoded = image.partition(",")
@@ -194,7 +189,7 @@ async def saved_turn(db, session_id, token):
 async def latest_run(db, session_id, *, open_only=False, lock=False):
     query = f"SELECT {RUN_FIELDS} FROM project_turn_runs WHERE session_id=:id"
     if open_only:
-        query += " AND state IN ('queued','running','pausing','paused','interrupted')"
+        query += " AND state IN ('queued','running','pausing')"
     query += " ORDER BY id DESC LIMIT 1"
     if lock:
         query += " FOR UPDATE"
@@ -308,10 +303,6 @@ async def observe_turn(sessionmaker, run_id: int, *, delta=False, cursor=""):
                                  lease=lease, seq=seq, message_id=message_id)
 
 
-class RecoveryIntent(BaseModel):
-    action: Literal["resume", "keep"]
-
-
 async def prior_submission(db, session_id, token):
     # 无论原任务是否已完成，重复提交同一条控制消息都返回原任务。
     found = await rows(db, f"""SELECT {RUN_FIELDS} FROM project_turn_runs
@@ -322,8 +313,7 @@ async def prior_submission(db, session_id, token):
     return found[0] if found else None
 
 
-async def queue_turn(db: AsyncSession, project: int, session_id: int, payload: TurnInput,
-                     *, recovery_prompt: LoadedPrompt | None = None, owner: int | None = None):
+async def queue_turn(db: AsyncSession, project: int, session_id: int, payload: TurnInput):
     await require_session(db, project, session_id, lock=True)
     existing = await prior_submission(db, session_id, payload.turn_id)
     if existing:
@@ -331,10 +321,7 @@ async def queue_turn(db: AsyncSession, project: int, session_id: int, payload: T
 
     current = await latest_run(db, session_id, open_only=True, lock=True)
     if current:
-        if (current["state"] not in ("paused", "pausing", "interrupted") or payload.mode != "auto"
-                or payload.images or recovery_prompt is None or owner is None):
-            raise HTTPException(409, "当前会话还有未完成的回复，请先恢复该回复或开启新会话")
-        return await resolve_recovery(db, project, session_id, current, payload, recovery_prompt, owner)
+        raise HTTPException(409, "当前回复仍在执行，请等回复完成或暂停后发送")
 
     if payload.model not in available_models():
         raise HTTPException(422, "所选模型尚未配置，请切换模型")
@@ -355,39 +342,6 @@ async def queue_turn(db: AsyncSession, project: int, session_id: int, payload: T
     await add_event(db, session_id, "user_message", event, run_id=run["id"])
     await add_event(db, session_id, "queued", telemetry.queued(run["id"]), run_id=run["id"])
     return run
-
-
-async def resolve_recovery(db, project, session_id, current, payload, prompt, owner):
-    event_sql = text("SELECT max(id) FROM project_session_events WHERE session_id=:session")
-    # 队列已满时避免付费判断恢复意图。意图识别后仍要在入队事务里重新检查。
-    if current["state"] != "pausing":
-        await assert_queue_has_room(db)
-    snapshot = await db.scalar(event_sql, {"session": session_id})
-    # 模型推理期间不占用连接或持有会话锁。回来后核对任务和事件版本。
-    await db.commit()
-    context = {"state": current["state"], "original_request": current["content"], "message": payload.content}
-    await assert_can_spend(owner)
-    result = await get_llm_client().complete(
-        feature="project_chat", tier=Tier.CHEAP, user_id=owner, related_id=project,
-        related_entity="project", trace_id=payload.turn_id.hex, system=prompt.system,
-        user=render_user(prompt.user_template, context=json.dumps(context, ensure_ascii=False)),
-        model=current["model"], response_schema=RecoveryIntent, reasoning_effort="none", prompt_version_id=prompt.id)
-    if not isinstance(result.parsed, RecoveryIntent):
-        raise HTTPException(502, "无法判断是否恢复，请重试")
-
-    await require_session(db, project, session_id, lock=True)
-    existing = await prior_submission(db, session_id, payload.turn_id)
-    if existing:
-        return existing
-    locked = await latest_run(db, session_id, open_only=True, lock=True)
-    if (not locked or locked["id"] != current["id"]
-            or await db.scalar(event_sql, {"session": session_id}) != snapshot):
-        raise HTTPException(409, "任务状态已变化，请刷新后重试")
-    if result.parsed.action != "resume":
-        raise HTTPException(409, "已保留当前进度。如需另提问题，请开启新会话。")
-    await add_event(db, session_id, "user_control", {"content": payload.content},
-                    run_id=locked["id"], key=f"command:{payload.turn_id}")
-    return await control_locked(db, session_id, locked, "resume")
 
 
 async def control_locked(db, session_id, current, action):
@@ -416,4 +370,8 @@ async def control_turn(db, session_id, run_id, action):
         WHERE session_id=:session AND id=:run FOR UPDATE""", session=session_id, run=run_id)
     if not items:
         raise HTTPException(404, "找不到对话回合")
+    if action == "resume" and items[0]["state"] in ("paused", "interrupted"):
+        latest = await latest_run(db, session_id)
+        if latest["id"] != run_id:
+            raise HTTPException(409, "本会话已有新消息，请在最新对话中继续")
     return await control_locked(db, session_id, items[0], action)

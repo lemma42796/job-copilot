@@ -196,7 +196,7 @@ function prepareSessions(project, count) {
 }
 
 const expectedEvents = [
-  'Intent', 'Decision', 'start:list_files', 'list_files', 'Decision',
+  'Decision', 'start:list_files', 'list_files', 'Decision',
   'start:read_section', 'read_section', 'Decision', 'start:search_notes', 'search_notes', 'Decision',
 ];
 
@@ -237,7 +237,7 @@ SELECT coalesce(json_agg(json_build_object(
   'queue_exit_at_ms', extract(epoch FROM least(o.started_at, o.terminal_at)) * 1000,
   'verified', coalesce(r.published AND r.state='succeeded' AND o.steps=:'expected'::jsonb
     AND o.started_at >= o.queued_at
-    AND o.claims=1 AND o.replies=1 AND c.total=5 AND c.uncached=5 AND c.settled=5, false)
+    AND o.claims=1 AND o.replies=1 AND c.total=4 AND c.uncached=4 AND c.settled=4, false)
 )), '[]'::json)
 FROM runs r LEFT JOIN observed o ON o.run_id=r.id
 LEFT JOIN calls c ON c.trace_id=replace(r.turn_id::text, '-', '');`, {

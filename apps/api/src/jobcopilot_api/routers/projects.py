@@ -4,7 +4,7 @@ import json
 from datetime import date, datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,7 +15,6 @@ from jobcopilot_api.infra import telemetry
 from jobcopilot_api.infra.auth import CurrentUserId
 from jobcopilot_api.infra.db import get_session, get_sessionmaker
 from jobcopilot_api.llm.tiers import ChatModel
-from jobcopilot_api.project_memory import PLAN_TEMPLATES, PROGRESS_NAME, PROJECT_GUIDE_V2
 from jobcopilot_api.services import project_sessions, project_vectors
 from jobcopilot_api.services.project_jobs import MAX_TARGETS, JobDescription, attach_jobs
 from jobcopilot_api.services.project_search import SemanticSearch
@@ -51,9 +50,6 @@ class EditInput(BaseModel):
     version: int = Field(ge=1)
 
 
-MEMORY_NAMES = {"AGENTS.md", PROGRESS_NAME, *PLAN_TEMPLATES}
-
-
 async def owned_project(project_id: int, user_id: CurrentUserId, session: Session) -> int:
     found = await session.scalar(text(
         "SELECT id FROM projects WHERE id=:id AND user_id=:owner"
@@ -85,10 +81,6 @@ async def create_project(payload: ProjectInput, session: Session, user_id: Curre
     project_id = await session.scalar(text(
         "INSERT INTO projects(user_id, name) VALUES (:owner, :name) RETURNING id"
     ), {"owner": user_id, "name": payload.name})
-    await session.execute(text("""
-        INSERT INTO project_documents(project_id,name,content,agent_writable)
-        VALUES (:project,'AGENTS.md',:content,true)
-    """), {"project": project_id, "content": PROJECT_GUIDE_V2})
     await project_sessions.create_session(session, project_id, default=True)
     await session.commit()
     return {"id": project_id, "name": payload.name, "sessions": []}
@@ -125,8 +117,6 @@ async def read_document(doc_id: int, project: Project, session: Session):
 
 @router.post("/{project_id}/documents", status_code=201)
 async def create_document(payload: DocumentInput, project: Project, session: Session):
-    if payload.name in MEMORY_NAMES:
-        raise HTTPException(409, "该文件名用于项目记忆，请换个文件名上传")
     await session.execute(text("UPDATE projects SET revision=revision+1 WHERE id=:p"), {"p": project})
     row = (await session.execute(text("""
         INSERT INTO project_documents(project_id, name, content) VALUES (:project, :name, :content)
@@ -136,6 +126,16 @@ async def create_document(payload: DocumentInput, project: Project, session: Ses
         raise HTTPException(409, "项目已有同名文件，请打开原文编辑")
     await session.commit()
     return dict(row)
+
+
+@router.post("/{project_id}/documents/upload", status_code=201)
+async def upload_document(file: UploadFile, project: Project, session: Session):
+    data = await file.read(MAX_RESUME_FILE_BYTES + 1)
+    if len(data) > MAX_RESUME_FILE_BYTES:
+        raise HTTPException(413, "资料文件不能超过 10 MB")
+    title, content, _ = await run_in_threadpool(read_resume_file, file.filename or "", data)
+    name = title[:252] + ".md"
+    return await create_document(DocumentInput(name=name, content=content), project, session)
 
 
 @router.get("/{project_id}/legacy-notes")
@@ -227,13 +227,10 @@ async def get_latest_turn(project: Project, session_id: int, session: Session):
 
 
 @router.post("/{project_id}/sessions/{session_id}/turns", status_code=202, response_model=RunStatus)
-async def submit_turn(request: Request, response: Response, user_id: CurrentUserId,
-                      payload: TurnInput, project: Project, session_id: int, session: Session):
+async def submit_turn(response: Response, payload: TurnInput, project: Project, session_id: int, session: Session):
     with telemetry.stage("chat.submit"):
         telemetry.set_trace_header(response.headers)
-        run = await project_sessions.queue_turn(
-            session, project, session_id, payload, owner=user_id,
-            recovery_prompt=request.app.state.prompt_versions[("project_control", "v1.0.0")])
+        run = await project_sessions.queue_turn(session, project, session_id, payload)
         await session.commit()
     return run
 
@@ -271,7 +268,7 @@ async def get_turn_image(project: Project, session_id: int, run_id: int,
 @router.post("/{project_id}/sessions/{session_id}/turns/{run_id}/{action}", response_model=RunStatus)
 async def control_turn(response: Response, project: Project, session_id: int, run_id: int,
                        action: Literal["pause", "resume"], session: Session):
-    await project_sessions.require_session(session, project, session_id)
+    await project_sessions.require_session(session, project, session_id, lock=True)
     with telemetry.stage("chat.control"):
         telemetry.set_trace_header(response.headers)
         run = await project_sessions.control_turn(session, session_id, run_id, action)
@@ -435,7 +432,7 @@ async def update_resume(resume_id: int, payload: ResumeInput, project: Project,
 
 @router.post("/{project_id}/turns")
 async def legacy_project_turn(
-    request: Request, response: Response, user_id: CurrentUserId, payload: TurnInput, project: Project, session: Session,
+    response: Response, payload: TurnInput, project: Project, session: Session,
 ):
     """兼容原项目对话接口，新界面通过会话接口提交并查询进度。"""
     session_id = await project_sessions.get_default(session, project)
@@ -444,9 +441,7 @@ async def legacy_project_turn(
         return prior
     with telemetry.stage("chat.submit"):
         telemetry.set_trace_header(response.headers)
-        run = await project_sessions.queue_turn(
-            session, project, session_id, payload, owner=user_id,
-            recovery_prompt=request.app.state.prompt_versions[("project_control", "v1.0.0")])
+        run = await project_sessions.queue_turn(session, project, session_id, payload)
         token = run["turn_id"]
         await session.commit()
     while run["state"] in ("queued", "running", "pausing"):

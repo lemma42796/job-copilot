@@ -15,7 +15,8 @@ from jobcopilot_api.llm.providers import chat_completions
 from jobcopilot_api.llm.providers.dummy import DummyProvider
 from jobcopilot_api.llm.providers.options import completion_options
 from jobcopilot_api.llm.tiers import DEEPSEEK, QWEN, Tier
-from jobcopilot_api.services.project_sessions import RecoveryIntent, TurnInput, available_models
+from jobcopilot_api.services.project_agent import Decision
+from jobcopilot_api.services.project_sessions import TurnInput, available_models
 from jobcopilot_api.settings import settings
 
 
@@ -44,10 +45,10 @@ async def test_deepseek_round_trip_and_repair(effort, monkeypatch):
     restored = TurnInput.model_validate_json(payload.model_dump_json())
     qwen, deepseek = DummyProvider(), DummyProvider()
     deepseek.queue(content="bad", tokens_in=1000, cached_tokens=500, tokens_out=100)
-    deepseek.queue(content='{"action":"resume"}', tokens_in=1000, cached_tokens=500, tokens_out=100)
+    deepseek.queue(content='{"reply":"继续"}', tokens_in=1000, cached_tokens=500, tokens_out=100)
     client = BaseLLMClient(provider=ModelRouter({QWEN: qwen, DEEPSEEK: deepseek}))
     result = await client.complete(feature="project_chat", tier=Tier.STANDARD, model=restored.model,
-        user=restored.content, reasoning_effort=restored.reasoning_effort, response_schema=RecoveryIntent)
+        user=restored.content, reasoning_effort=restored.reasoning_effort, response_schema=Decision)
     assert result.model == DEEPSEEK and result.cost_cny == Decimal("0.00182") + Decimal("0.00091")
     assert not qwen.calls and len(deepseek.calls) == 2
     for request in deepseek.calls:

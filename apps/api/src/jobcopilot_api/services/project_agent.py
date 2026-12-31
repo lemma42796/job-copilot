@@ -2,7 +2,6 @@
 import json
 import re
 from hashlib import sha256
-from typing import Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
@@ -12,7 +11,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from jobcopilot_api.infra.project_text_pool import ProjectTextPool
 from jobcopilot_api.infra.prompts import LoadedPrompt
 from jobcopilot_api.llm.tiers import ReasoningEffort, Tier
-from jobcopilot_api.project_memory import PLAN_TEMPLATES, PROGRESS_NAME, PROGRESS_TEMPLATE
 from jobcopilot_api.services import project_rag, project_search, project_vectors
 from jobcopilot_api.services.project_context import fit_prompt, session_history
 from jobcopilot_api.services.project_jobs import JobDescription, attach_jobs
@@ -21,7 +19,6 @@ from jobcopilot_api.services.project_sessions import rows, saved_turn
 from jobcopilot_api.services.project_turn import TurnRun, VisibleOutput
 
 
-ChatMode = Literal["chat", "plan", "resume"]
 TOOL_ATTEMPT_LIMIT = 2
 
 
@@ -47,33 +44,27 @@ def tool_key(name, req):
     return f"tool:{name}:" + sha256(arguments.encode()).hexdigest()
 
 
-def apply_edits(edits, mode, versions, originals, writable, templates):
+def apply_edits(edits, versions, originals, writable):
     updated = {}
     for edit in edits:
         name = edit.name
-        if mode == "plan" and name == PROGRESS_NAME:
-            raise ValueError("更新计划时请保留学习进度")
-        if mode != "plan" and name in PLAN_TEMPLATES and name not in versions:
-            raise ValueError("用户要求制定计划时才创建岗位要求和学习计划")
-        if name not in versions and name not in templates and name not in updated:
+        if name not in versions and name not in updated:
             if edit.before or not re.fullmatch(r"[^/\\\x00\r\n]{1,250}\.md", name):
                 raise ValueError("新专题名称或修改位置无效")
             updated[name] = edit.after
             continue
         if name not in updated and (name not in writable or name not in originals):
-            raise ValueError("AI 只能修改已读取的项目记忆")
+            raise ValueError("该文件只读，请换用其他文件或在对话中回复")
         old = updated.get(name, originals.get(name, ""))
         if not edit.before or old.count(edit.before) != 1:
             raise ValueError("AI 没有定位到唯一的原文，请重试")
         updated[name] = old.replace(edit.before, edit.after, 1)
-    for name in updated.keys() - versions.keys() - templates.keys():
-        if name not in updated.get("AGENTS.md", ""):
-            raise ValueError("新专题缺少导航条目")
     return updated
 
 
 async def respond(
-    db: AsyncSession, run: TurnRun, message: str, mode: ChatMode, prompt: LoadedPrompt, *,
+    db: AsyncSession, run: TurnRun, message: str, prompt: LoadedPrompt, *,
+    hint: str | None = None,
     reasoning_effort: ReasoningEffort | None = None, images: list[str] | None = None,
     text_pool: ProjectTextPool | None = None,
 ):
@@ -81,26 +72,14 @@ async def respond(
     state = (await rows(db, """SELECT name, revision, targets, resume_id FROM projects
         WHERE id=:p AND user_id=:u""", p=project, u=owner))[0]
     await run.check_revision(db, state["revision"])
-    if mode == "plan" and not state["targets"]:
-        raise HTTPException(422, "请先选择目标岗位")
     documents = await rows(db, "SELECT d.name,d.version,d.agent_writable " + project_search.OWNED_DOCUMENTS
                            + " ORDER BY d.id", project=project, owner=owner)
     versions = {d["name"]: d["version"] for d in documents}
     writable = {d["name"] for d in documents if d["agent_writable"]}
-    templates = {}
-    if mode == "plan":
-        if any(name in versions and name not in writable for name in PLAN_TEMPLATES):
-            raise HTTPException(409, "项目已有与计划同名的个人文件，请保留原文并换名后再制定计划")
-        templates.update({name: body for name, body in PLAN_TEMPLATES.items() if name not in versions})
-    if PROGRESS_NAME not in versions:
-        templates[PROGRESS_NAME] = PROGRESS_TEMPLATE
-    writable.update(templates)
     originals = {}
 
     async def load_original(name):
-        if name in templates:
-            originals[name] = templates[name]
-        elif name in versions and name not in originals:
+        if name in versions and name not in originals:
             doc = await rows(db, "SELECT d.content,d.version " + project_search.OWNED_DOCUMENTS
                              + " AND d.name=:name", project=project, owner=owner, name=name)
             if not doc or doc[0]["version"] != versions[name]:
@@ -156,41 +135,39 @@ async def respond(
         return result
 
     targets = {t["jd_id"]: t for t in state["targets"]}
-    jds = await rows(db, """SELECT id, title, raw_text FROM jds WHERE user_id=:u
-        AND deleted_at IS NULL AND id = ANY(CAST(:ids AS bigint[])) ORDER BY id""",
-        u=owner, ids=list(targets))
-    if mode == "plan" and len(jds) != len(targets):
-        raise HTTPException(409, "所选岗位已移除，请重新选择")
-    resume = await rows(db, """SELECT title, content_md FROM resumes WHERE user_id=:u
-        AND deleted_at IS NULL AND id=:id""", u=owner, id=state["resume_id"])
+    jds = []
+    if targets:
+        jds = await rows(db, """SELECT id, title, raw_text FROM jds WHERE user_id=:u
+            AND deleted_at IS NULL AND id = ANY(CAST(:ids AS bigint[])) ORDER BY id""",
+            u=owner, ids=list(targets))
+    resume = []
+    if state["resume_id"] is not None:
+        resume = await rows(db, """SELECT content_md FROM resumes WHERE user_id=:u
+            AND deleted_at IS NULL AND id=:id""", u=owner, id=state["resume_id"])
     summary, history = await session_history(db, run)
-    context = {"project_id": project, "project": state["name"], "mode": mode, "request": message,
-               "history": history, "history_summary": summary,
-               "jobs": [{**targets[j["id"]], "title": j["title"]} for j in jds],
-               "tools": []}
+    context = {"project_id": project, "project": state["name"], "request": message,
+               "history": history, "history_summary": summary, "tools": []}
+    if hint:
+        context["request_hint"] = hint
+    if jds:
+        context["jobs"] = [{**targets[j["id"]], "title": j["title"]} for j in jds]
+    if versions:
+        context["files"] = [{"name": name, "editable": name in writable} for name in list(versions)[:50]]
+        context["file_count"] = len(versions)
+    previous = await rows(db, """SELECT state, payload->>'content' AS content FROM project_turn_runs
+        WHERE session_id=:session AND id<:run ORDER BY id DESC LIMIT 1""", session=run.session_id, run=run.id)
+    if previous and previous[0]["state"] in ("paused", "interrupted"):
+        context["unfinished_request"] = previous[0]["content"]
     image_parts = [{"type": "image_url", "image_url": {"url": image}} for image in images or ()]
     # 将原始输入作为可分页读取的虚拟文件，避免每次练习都塞入全部 JD。
     sources = {f"JD/{j['id']}": j["raw_text"] for j in jds}
     if resume:
         sources["简历/当前"] = resume[0]["content_md"]
-    elif mode == "resume":
-        raise HTTPException(422, "请先选择简历")
-    context["sources"] = list(sources)
-    note_names = set(versions) - writable
-    consulted = set()
-    required = ["AGENTS.md", PROGRESS_NAME]
-    if mode == "plan":
-        required += PLAN_TEMPLATES.keys()
-        context["source_text"] = {k: excerpt(v, ReadSection(name=k)) for k, v in sources.items()}
-    for name in required:
-        await load_original(name)
-    context["memory"] = {name: await call_tool("read_section", ReadSection(name=name), read_section)
-                         for name in required}
-    seen_tools = {tool_key("read_section", ReadSection(name=name)) for name in required}
-    read_for_edit = set(required)
+    if sources:
+        context["sources"] = list(sources)
+    seen_tools = set()
     invalid_edits = set()
-    # 旧回合的 decision 只读到了图片转写。改用原图后从第一步重新判断。
-    step_name = "image_decision" if image_parts else "decision"
+    # 不重放旧版固定流程生成的决策。
     step = 0
     while True:
         user = await fit_prompt(db, run, prompt, context)
@@ -200,7 +177,7 @@ async def respond(
                 {"role": "system", "content": prompt.system},
                 {"role": "user", "content": [*image_parts, {"type": "text", "text": user}]},
             ]
-        decision = await run.model(db, f"{step_name}:{step}", Decision, tier=Tier.STANDARD,
+        decision = await run.model(db, f"agent_decision:{step}", Decision, tier=Tier.STANDARD,
             system=prompt.system, temperature=0.2, reasoning_effort=reasoning_effort,
             user=user, messages=messages, prompt_version_id=prompt.id, preview_field="reply")
         step += 1
@@ -224,17 +201,9 @@ async def respond(
             try:
                 # 恢复时工具结果来自日志，编辑仍以当前版本的完整原文校验。
                 for edit in decision.edits:
-                    if edit.name in writable and edit.name in read_for_edit:
+                    if edit.name in writable:
                         await load_original(edit.name)
-                updated = apply_edits(decision.edits, mode, versions, originals, writable, templates)
-                if mode == "plan":
-                    if note_names and not consulted:
-                        raise ValueError("请先搜索项目笔记或读取相关笔记，再判断资料缺口")
-                    for name, template in PLAN_TEMPLATES.items():
-                        if originals[name].strip() == template.strip() and (
-                            not updated.get(name, "").strip() or updated[name].strip() == template.strip()
-                        ):
-                            raise ValueError(f"请将首次分析结果写入{name}")
+                updated = apply_edits(decision.edits, versions, originals, writable)
             except ValueError as exc:
                 invalid = (str(exc), tuple(edit.model_dump_json() for edit in decision.edits))
                 if invalid in invalid_edits:
@@ -256,14 +225,6 @@ async def respond(
             seen_tools.add(key)
             found = await call_tool(name, req, perform)
             observations.append({"tool": name, "request": req.model_dump(), "result": found})
-            if name == "read_section" and "text" in found:
-                read_for_edit.add(req.name)
-                if req.name in note_names:
-                    consulted.add(req.name)
-            elif name == "search_notes" and isinstance(found, list) and (req.name is None or req.name in note_names):
-                consulted.add(name)
-            elif name in ("semantic_search", "rag_search"):
-                consulted.update(m["name"] for m in found["matches"] if m["name"] in note_names)
         if observations:
             context.pop("repeated_tools", None)
             context["tools"].append(observations)
@@ -288,7 +249,7 @@ async def respond(
         args = {"p": project, "name": name, "content": content}
         if name in versions:
             sql = """UPDATE project_documents SET content=:content, version=version+1
-                WHERE project_id=:p AND name=:name AND version=:version RETURNING id"""
+                WHERE project_id=:p AND name=:name AND version=:version AND agent_writable RETURNING id"""
             args["version"] = versions[name]
         else:
             sql = """INSERT INTO project_documents(project_id,name,content,agent_writable)
