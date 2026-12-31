@@ -104,6 +104,7 @@ async def execute(run: TurnRun, row: dict, prompts, text_pool: ProjectTextPool, 
             await run.load_steps(db)
             await run.ready(db)
             payload = TurnInput.model_validate(row["payload"])
+            run.chat_model = payload.model
             if payload.mode == "auto":
                 payload = await project_interview.resolve_mode(db, run, payload,
                                                                prompts[("project_chat", "v1.2.1")])

@@ -26,13 +26,14 @@ flowchart TD
     DB <-->|Pending tasks and results| Worker
     Worker <-->|Publish and consume task IDs| RabbitMQ
     Worker <-->|Generation and embeddings| Model["DashScope / Qwen"]
+    Worker <-->|Project chat| DeepSeek["DeepSeek V4.1 Flash"]
     Worker -->|Snapshots and deltas| Redis["Redis Streams"]
     Redis -->|Resume from cursor| API
 ```
 
 ## Quick start
 
-For a fresh install, use Docker Compose v2 and a [DashScope API key](https://bailian.console.aliyun.com/). By default, JobCopilot sends relevant project content to DashScope for model inference.
+For a fresh install, use Docker Compose v2 and a [DashScope API key](https://bailian.console.aliyun.com/). By default, JobCopilot sends relevant project content to DashScope for model inference. Set `JOBCOPILOT_DEEPSEEK_API_KEY` to enable DeepSeek V4.1 Flash in project chat. Selecting it sends the relevant project content, history and images to DeepSeek for generation. Embeddings and reranking still use DashScope.
 
 > **Upgrading an existing installation**
 > Migration `0039` permanently drops `jobs` and `job_events`. Back up the database, retire clients of the legacy jobs API, stop legacy producers, drain the queues with the old workers, archive dead letters, then stop those workers before migrating.
@@ -51,6 +52,8 @@ docker compose up -d --wait postgres
 docker compose run --rm --no-deps -w /app/apps/api api alembic upgrade head
 docker compose up -d
 ```
+
+For routine startup, run `./start.sh` from the project root. Use `./start.sh --build` to rebuild after code changes. On macOS it reads `JobCopilot.JOBCOPILOT_DASHSCOPE_API_KEY`, optional `JobCopilot.DEEPSEEK_API_KEY` and the optional pair `JobCopilot.JOBCOPILOT_LANGFUSE_PUBLIC_KEY` and `JobCopilot.JOBCOPILOT_LANGFUSE_SECRET_KEY` from the current user's login keychain. For an environment configured solely through `.env`, run `docker compose up -d` directly.
 
 [Register](http://localhost:3000/login) and create a project. Add a role, resume, and notes under **项目资料** (Project materials), then send **开始模拟面试** (Start a mock interview).
 

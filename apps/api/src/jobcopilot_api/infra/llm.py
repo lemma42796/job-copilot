@@ -15,9 +15,14 @@ from jobcopilot_api.infra.db import get_sessionmaker
 from jobcopilot_api.infra.redis_client import close_redis
 from jobcopilot_api.llm.admission import get_llm_admission_gate
 from jobcopilot_api.llm.cache_store import CacheStore, NoopCacheStore, PostgresCacheStore
-from jobcopilot_api.llm.client import BaseLLMClient, CallLogger, LLMClient, Provider
+from jobcopilot_api.llm.client import (
+    BaseLLMClient, CallLogger, LLMClient, OnTokenCallback, Provider, ProviderRequest, ProviderResponse,
+)
 from jobcopilot_api.llm.db_logger import DBCallLogger
+from jobcopilot_api.llm.errors import LLMAuthError
+from jobcopilot_api.llm.providers.chat_completions import ChatCompletionsProvider
 from jobcopilot_api.llm.providers.dashscope import DashscopeProvider
+from jobcopilot_api.llm.tiers import DEEPSEEK, QWEN
 from jobcopilot_api.llm.providers.stub import StubProvider
 from jobcopilot_api.llm.quota import Quota
 from jobcopilot_api.llm.write_buffer import WriteBuffer
@@ -63,12 +68,28 @@ async def close_quota() -> None:
 _client: LLMClient | None = None
 
 
+class ModelRouter:
+    def __init__(self, providers: dict[str, Provider]) -> None:
+        self.providers = providers
+
+    async def complete(self, request: ProviderRequest, *, on_token: OnTokenCallback | None = None) -> ProviderResponse:
+        provider = self.providers.get(request.model)
+        if provider is None:
+            raise LLMAuthError("所选模型未配置")
+        return await provider.complete(request, on_token=on_token)
+
+
 def _build_default_provider() -> Provider:
     # P8 压测:JOBCOPILOT_LLM_PROVIDER=stub 时上游换为固定延迟 / 固定并发
     # 上限的假实现,零真实调用零真实余额。
     if settings.llm_provider == "stub":
         return StubProvider()
-    return DashscopeProvider(api_key=settings.dashscope_api_key)
+    providers: dict[str, Provider] = {QWEN: DashscopeProvider(api_key=settings.dashscope_api_key)}
+    if settings.deepseek_api_key:
+        providers[DEEPSEEK] = ChatCompletionsProvider(
+            api_key=settings.deepseek_api_key, base_url="https://api.deepseek.com",
+        )
+    return ModelRouter(providers)
 
 
 def get_rerank_client() -> httpx.AsyncClient:

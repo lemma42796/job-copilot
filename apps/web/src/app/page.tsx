@@ -7,11 +7,11 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import type { components } from '@jobcopilot/schemas';
 import { jsonFetch } from '@/lib/api';
-import { getStoredSession } from '@/lib/auth';
+import { useModelPicker, type Model, type Picker } from './model-picker';
 
 import { ImportNote } from './import-note';
-import { isReasoningEffort, ProjectChat, SessionLog } from './project-chat';
-import type { ReasoningEffort, SessionItem } from './project-chat';
+import { ProjectChat, SessionLog } from './project-chat';
+import type { SessionItem } from './project-chat';
 import { ProjectSources } from './project-sources';
 
 type Item = { id: number; name: string };
@@ -66,11 +66,6 @@ const indexLabels = {
 type IndexStatus = { version: number; index_state: keyof typeof indexLabels };
 type Document = Item & IndexStatus & { content: string };
 type SourcesStatus = { resume_id: number | null; targets: unknown[]; has_notes: boolean };
-function reasoningEffortStorageKey() {
-  const email = getStoredSession()?.email?.trim().toLowerCase();
-  return email ? `jobcopilot.reasoning-effort:${email}` : 'jobcopilot.reasoning-effort';
-}
-
 const field = 'rounded-apple border border-border px-3 py-2';
 const button = 'rounded-lg bg-accent px-3 py-2 text-white disabled:opacity-50';
 const panel = 'space-y-3 rounded-apple border border-border p-4';
@@ -155,13 +150,12 @@ function Editor({ base, id, generation, onSaved }: {
   </section>;
 }
 
-function Workspace({ project, session, reasoningEffort, onNewSession, onSessionStarted, onReasoningEffortChange }: {
+function Workspace({ project, session, picker, onNewSession, onSessionStarted }: {
   project: Project;
   session?: SessionItem;
-  reasoningEffort: ReasoningEffort;
+  picker: Picker;
   onNewSession: () => void;
   onSessionStarted: (session: SessionItem, open: boolean) => void;
-  onReasoningEffortChange: (effort: ReasoningEffort) => void;
 }) {
   const base = '/api/projects/' + project.id;
   const docs = useResource<Item[]>(base + '/documents');
@@ -218,7 +212,7 @@ function Workspace({ project, session, reasoningEffort, onNewSession, onSessionS
     {(error || docs.error || sources.error) &&
       <p role="alert" className="px-5 text-sm text-danger">{error || docs.error || sources.error}</p>}
     <ProjectChat key={sessionPath ?? 'new'} sessionsPath={base + '/sessions'} path={sessionPath} sourcesReady={sourcesReady}
-      reasoningEffort={reasoningEffort} onReasoningEffortChange={onReasoningEffortChange}
+      picker={picker}
       onSessionStarted={onSessionStarted} onTurnFinished={onTurnFinished} onTurnOpen={setTurnOpen} />
     {drawer === 'log' && sessionPath && <SessionLog key={sessionPath} path={sessionPath} onClose={() => setDrawer(undefined)} />}
     <aside hidden={drawer !== 'files'} className="project-drawer space-y-3">
@@ -255,24 +249,9 @@ function ProjectsPage() {
   const router = useRouter();
   const [slot, setSlot] = useState<HTMLElement | null>(null);
   const [adding, setAdding] = useState(false);
-  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('medium');
+  const models = useResource<Model[]>('/api/projects/chat-models');
+  const picker = useModelPicker(models.data);
   useEffect(() => { setSlot(document.getElementById('project-list-slot')); }, []);
-  useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(reasoningEffortStorageKey());
-      if (isReasoningEffort(saved)) setReasoningEffort(saved);
-    } catch {
-      // 浏览器禁用本地存储时保留默认值。
-    }
-  }, []);
-  function changeReasoningEffort(effort: ReasoningEffort) {
-    setReasoningEffort(effort);
-    try {
-      window.localStorage.setItem(reasoningEffortStorageKey(), effort);
-    } catch {
-      // 浏览器禁用本地存储时，本次仍可切换档位。
-    }
-  }
   const projects = useResource<Project[]>('/api/projects');
   const [name, setName] = useState('');
   const [creating, setCreating] = useState(false);
@@ -333,10 +312,9 @@ function ProjectsPage() {
         project={project} active={project.id === current?.id} sessionId={session?.id} />)}</ul>
       {current && error && <p role="alert">{error}</p>}
     </section>, slot)}
-    {current ? <Workspace key={current.id} project={current} session={session} reasoningEffort={reasoningEffort}
+    {current ? <Workspace key={current.id} project={current} session={session} picker={picker}
       onNewSession={() => router.push(projectHref(current.id, 'new'), { scroll: false })}
-      onSessionStarted={(saved, open) => onSessionStarted(current, saved, open)}
-      onReasoningEffortChange={changeReasoningEffort} /> :
+      onSessionStarted={(saved, open) => onSessionStarted(current, saved, open)} /> :
       <div className="mx-auto flex h-full max-w-sm flex-col justify-center gap-4 p-5">
         <h1 className="text-xl font-semibold">{projects.data ? '创建第一个面试项目' : '正在读取项目…'}</h1>
         {projects.data && (adding ? createForm :

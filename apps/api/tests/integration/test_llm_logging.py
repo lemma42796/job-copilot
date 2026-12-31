@@ -658,3 +658,33 @@ async def test_rag_project_scope(funded_user, sessionmaker_, monkeypatch):
         assert semantic["lexical_rank"] is None and semantic["vector_rank"] is not None
         narrowed = await search(db, project, funded_user, section, revision=0)
         assert [m["excerpt"] for m in narrowed["matches"]] == ["# 确认\n消息确认"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("hour,period,amount,minimum", [
+    (10, "peak", "0.001820", "0.524288"),
+    (13, "off_peak", "0.000910", "0.262144"),
+])
+async def test_deepseek_usage_charge(funded_user, sessionmaker_, monkeypatch, hour, period, amount, minimum):
+    from datetime import datetime
+    from decimal import Decimal
+    from jobcopilot_api.llm.pricing import deepseek_quote
+
+    quote = deepseek_quote(datetime.fromisoformat(f"2027-01-04T{hour}:00:00+08:00"))
+    monkeypatch.setattr("jobcopilot_api.llm.client.deepseek_quote", lambda: quote)
+
+    dummy = DummyProvider()
+    dummy.queue(content="ok", tokens_in=1000, cached_tokens=500, tokens_out=100)
+    client = BaseLLMClient(provider=dummy, meter_requests=True)
+    await client.complete(feature="project_chat", tier=Tier.STANDARD, user="hello", user_id=funded_user,
+                          model="deepseek-flash", reasoning_effort="high")
+    async with sessionmaker_.begin() as db:
+        row = (await db.execute(sa.text("""
+            SELECT model, billing_status, cost_cny, cached_tokens, reserved_cny, metadata
+            FROM llm_calls WHERE user_id=:u
+        """), {"u": funded_user})).one()
+        assert row[:4] == ("deepseek-flash", "charged", Decimal(amount), 500)
+        assert row.metadata["pricing"]["period"] == period
+        assert Decimal(minimum) <= row.reserved_cny < Decimal(minimum) + Decimal("0.001")
+        assert (await db.execute(sa.text("SELECT balance_cny, frozen_cny FROM user_balances WHERE user_id=:u"),
+                                 {"u": funded_user})).one() == (1 - Decimal(amount), 0)

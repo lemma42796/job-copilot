@@ -22,7 +22,7 @@ import json
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from time import monotonic, time_ns
 from typing import Any, Protocol
 
@@ -51,8 +51,8 @@ from jobcopilot_api.llm.errors import (
     LLMTimeoutError,
     LLMUpstreamError,
 )
-from jobcopilot_api.llm.pricing import cost_for
-from jobcopilot_api.llm.tiers import ReasoningEffort, Tier, tier_to_model
+from jobcopilot_api.llm.pricing import cost_for, deepseek_quote, generation_rates
+from jobcopilot_api.llm.tiers import DEEPSEEK, ChatModel, ReasoningEffort, Tier, generation_config
 
 logger = structlog.get_logger(__name__)
 
@@ -88,8 +88,11 @@ class ProviderRequest:
     feature: str = ""
     billing: dict[str, Any] | None = None
     messages: list[ChatMessage] | None = None
-    # 思考力度档位,thinking_mode=False 时忽略。见 tiers.TierConfig。
     reasoning_effort: str | None = None
+
+    @property
+    def breaker_name(self) -> str:
+        return "deepseek" if self.model == DEEPSEEK else "upstream"
 
 
 @dataclass(frozen=True)
@@ -100,6 +103,7 @@ class ProviderResponse:
     cached_tokens: int
     cache_creation_input_tokens: int = 0
     provider_id: str | None = None
+    cost_cny: Decimal = Decimal(0)
 
 
 class Provider(Protocol):
@@ -174,6 +178,7 @@ class LLMRequest:
     related_id: int | None = None
     prompt_version_id: int | None = None
     reasoning_effort: ReasoningEffort | None = None
+    model: ChatModel | None = None
 
 
 class LLMClient(Protocol):
@@ -195,6 +200,7 @@ class LLMClient(Protocol):
         timeout_s: float | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
+        model: ChatModel | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         user_id: int | None = None,
         trace_id: str | None = None,
@@ -334,6 +340,7 @@ class _CallAccumulator:
     cache_creation_input_tokens: int = 0
     content: str = ""
     parsed: BaseModel | None = None
+    cost_cny: Decimal = Decimal(0)
     schema_attempt: int = 0  # 0 first try, 1 retry-with-schema-reminder
 
 
@@ -411,6 +418,7 @@ class BaseLLMClient:
         timeout_s: float | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
+        model: ChatModel | None = None,
         reasoning_effort: ReasoningEffort | None = None,
         user_id: int | None = None,
         trace_id: str | None = None,
@@ -421,14 +429,7 @@ class BaseLLMClient:
         on_stream_reset: OnStreamReset | None = None,
     ) -> LLMResult:
         del cache_system  # ADR-0004 D2: explicit cache markers live in messages.
-        cfg = tier_to_model(tier)
-        if reasoning_effort is not None:
-            thinking_mode = reasoning_effort != "none"
-            cfg = replace(
-                cfg,
-                thinking_mode=thinking_mode,
-                reasoning_effort=reasoning_effort if thinking_mode else None,
-            )
+        cfg = generation_config(tier, model, reasoning_effort)
         billing: dict[str, Any] | None = None
         if self._meter_requests and user_id is not None:
             billing = dict(user_id=user_id, tier=tier.value, trace_id=trace_id, related_entity=related_entity,
@@ -692,7 +693,7 @@ class BaseLLMClient:
     ) -> ProviderResponse:
         """Apply process-wide backpressure before touching the provider."""
         # P7:熔断先于闸门 —— 熔断期内连信号量都不该占。
-        breaker.check()
+        breaker.check(request.breaker_name)
         try:
             return await self._call_with_retry(
                 request, on_token=on_token, on_stream_reset=on_stream_reset
@@ -720,27 +721,39 @@ class BaseLLMClient:
                     request, on_token=first_chunk if on_token is not None else None
                 )
 
-        if request.billing is None:
-            return await send()
+        # 限流等待结束后逐次取价。流式响应和结算重试不能按结束时间重新定价。
+        quote = deepseek_quote() if request.model == DEEPSEEK else None
 
-        from jobcopilot_api.llm.pricing import price_table
-        from jobcopilot_api.llm.providers.dashscope import chat_completion_options
+        async def priced_send() -> ProviderResponse:
+            response = await send()
+            cost = cost_for(model=request.model, tokens_in=response.tokens_in, tokens_out=response.tokens_out,
+                            cached_tokens=response.cached_tokens, quote=quote,
+                            cache_creation_input_tokens=response.cache_creation_input_tokens)
+            return replace(response, cost_cny=cost)
+
+        if request.billing is None:
+            return await priced_send()
+
+        from jobcopilot_api.llm.providers.options import completion_options
         from jobcopilot_api.models.llm_call import LlmCall
-        from jobcopilot_api.services.model_billing import metered
+        from jobcopilot_api.services.model_billing import UNIT, metered
 
         # 保守估计输入，含消息包装和图片。最终以供应商返回的用量为准。
         payload = request.messages or [request.system, request.user]
         size = len(json.dumps(payload, ensure_ascii=False).encode()) + 32 * len(payload)
-        rates = price_table()[request.model]
-        options = chat_completion_options(model=request.model, thinking_mode=request.thinking_mode,
-            reasoning_effort=request.reasoning_effort, max_tokens=request.max_tokens, temperature=request.temperature)
-        output_limit = options.get("max_completion_tokens", request.max_tokens)
+        rates = generation_rates(request.model, quote)
+        options = completion_options(request)
+        output_limit = options.get("max_completion_tokens", options.get("max_tokens", request.max_tokens))
         estimate = (size * max(rates.in_, rates.cache_creation_in) + output_limit * rates.out) / 1_000_000
         call = LlmCall(**request.billing, model=request.model, feature=request.feature,
                        thinking_mode=request.thinking_mode, billing_channel="generation")
-        return await metered(call, estimate, send,
-            lambda r: cost_for(model=request.model, tokens_in=r.tokens_in, tokens_out=r.tokens_out,
-                               cached_tokens=r.cached_tokens, cache_creation_input_tokens=r.cache_creation_input_tokens))
+        if quote:
+            call.metadata_json = {"pricing": quote.metadata()}
+        response = await metered(call, estimate, priced_send, lambda r: r.cost_cny)
+        if quote and response.tokens_in:
+            # 按每次扣款精度累加，跨时段格式修复后的展示金额与流水一致。
+            return replace(response, cost_cny=response.cost_cny.quantize(UNIT, rounding=ROUND_HALF_UP))
+        return response
 
     async def _send_once(
         self, request: ProviderRequest, on_token: OnTokenCallback | None
@@ -806,15 +819,16 @@ class BaseLLMClient:
                     resp = await self._send_once(request, on_token)
                 except LLMUpstreamError as exc:
                     if exc.upstream_status_code == 429:
-                        breaker.record_rate_limited()
+                        breaker.record_rate_limited(request.breaker_name)
                     raise
-                breaker.record_success()
+                breaker.record_success(request.breaker_name)
                 return resp
         # Unreachable: AsyncRetrying with reraise=True always either returns or raises.
         raise RuntimeError("retry loop exited without result")  # pragma: no cover
 
     @staticmethod
     def _absorb(acc: _CallAccumulator, resp: ProviderResponse) -> None:
+        acc.cost_cny += resp.cost_cny
         acc.tokens_in += resp.tokens_in
         acc.tokens_out += resp.tokens_out
         acc.cached_tokens += resp.cached_tokens
@@ -839,13 +853,6 @@ class BaseLLMClient:
         cached: bool,
     ) -> LLMResult:
         latency_ms = int((monotonic() - started) * 1000)
-        cost = cost_for(
-            model=cfg.model,
-            tokens_in=acc.tokens_in,
-            cached_tokens=acc.cached_tokens,
-            cache_creation_input_tokens=acc.cache_creation_input_tokens,
-            tokens_out=acc.tokens_out,
-        )
         return LLMResult(
             content=acc.content,
             parsed=acc.parsed,
@@ -853,7 +860,7 @@ class BaseLLMClient:
             tokens_out=acc.tokens_out,
             cached_tokens=acc.cached_tokens,
             cache_creation_input_tokens=acc.cache_creation_input_tokens,
-            cost_cny=cost,
+            cost_cny=acc.cost_cny,
             latency_ms=latency_ms,
             model=cfg.model,
             feature=feature,

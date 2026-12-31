@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     )
 
     dashscope_api_key: str = Field(default="")
+    deepseek_api_key: str = Field(default="", repr=False)
     dashscope_api_host: str = Field(default="")
     llm_provider: str = Field(default="dashscope")
 

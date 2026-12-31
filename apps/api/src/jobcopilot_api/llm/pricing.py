@@ -8,7 +8,11 @@ Responses API tool prices are CNY per 1K calls.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from warnings import warn
+
+from jobcopilot_api.llm.tiers import DEEPSEEK
 
 
 @dataclass(frozen=True)
@@ -37,6 +41,55 @@ class ToolCallPricing:
 
     per_1k_calls: Decimal
     limited_free: bool = False
+
+
+_BEIJING = timezone(timedelta(hours=8))
+# 国务院办公厅年度放假安排，按月列出闭区间。周末调休上班仍为空闲。
+_HOLIDAYS = {
+    2026: ((1, 1, 3), (2, 15, 23), (4, 4, 6), (5, 1, 5), (6, 19, 21), (9, 25, 27), (10, 1, 7)),
+    2027: ((1, 1, 3), (2, 5, 13), (4, 3, 5), (5, 1, 5), (6, 9, 9), (9, 15, 15), (10, 1, 7)),
+}
+_DAYS_OFF = frozenset(
+    date(year, month, day)
+    for year, ranges in _HOLIDAYS.items()
+    for month, start, end in ranges
+    for day in range(start, end + 1)
+)
+_DEEPSEEK_RATES = {
+    "peak": Pricing(Decimal("2"), Decimal("0.04"), Decimal("0"), Decimal("8")),
+    "off_peak": Pricing(Decimal("1"), Decimal("0.02"), Decimal("0"), Decimal("4")),
+}
+
+
+@dataclass(frozen=True)
+class DeepSeekQuote:
+    at: datetime
+    period: str
+
+    @property
+    def rates(self) -> Pricing:
+        return _DEEPSEEK_RATES[self.period]
+
+    def metadata(self) -> dict[str, str]:
+        return {
+            "quoted_at": self.at.isoformat(),
+            "period": self.period,
+            "input_cny_per_million": str(self.rates.in_),
+            "cached_input_cny_per_million": str(self.rates.cached_in),
+            "output_cny_per_million": str(self.rates.out),
+        }
+
+
+def deepseek_quote(at: datetime | None = None) -> DeepSeekQuote:
+    if at is not None and at.utcoffset() is None:
+        raise ValueError("计价时间必须带时区")
+    local = datetime.now(_BEIJING) if at is None else at.astimezone(_BEIJING)
+    peak = local.weekday() < 5 and (9 <= local.hour < 12 or 14 <= local.hour < 18)
+    if peak and local.year not in _HOLIDAYS:
+        # 避免日历未更新导致假期多扣费。
+        warn(f"缺少 {local.year} 年节假日表，DeepSeek 暂按空闲价计费", RuntimeWarning)
+        peak = False
+    return DeepSeekQuote(local, "peak" if peak and local.date() not in _DAYS_OFF else "off_peak")
 
 
 _TABLE: dict[str, Pricing] = {
@@ -92,9 +145,15 @@ _RESPONSES_TOOL_TABLE: dict[str, ToolCallPricing] = {
 }
 
 
-def price_table() -> dict[str, Pricing]:
+def generation_rates(model: str, quote: DeepSeekQuote | None = None) -> Pricing:
+    if model == DEEPSEEK:
+        return (quote or deepseek_quote()).rates
+    return _TABLE[model]
+
+
+def price_table(at: datetime | None = None) -> dict[str, Pricing]:
     """Read-only view of the price table (returns a shallow copy)."""
-    return dict(_TABLE)
+    return {**_TABLE, DEEPSEEK: deepseek_quote(at).rates}
 
 
 def batch_price_table() -> dict[str, BatchPricing]:
@@ -117,6 +176,7 @@ def cost_for(
     cached_tokens: int,
     tokens_out: int,
     cache_creation_input_tokens: int = 0,
+    quote: DeepSeekQuote | None = None,
 ) -> Decimal:
     """Compute total cost in CNY.
 
@@ -126,8 +186,9 @@ def cost_for(
     LLMResult; the missing-model condition is recorded by surrounding logging
     instead of raising here.
     """
-    pricing = _TABLE.get(model)
-    if pricing is None:
+    try:
+        pricing = generation_rates(model, quote)
+    except KeyError:
         return Decimal("0")
 
     creation_in = max(cache_creation_input_tokens, 0)

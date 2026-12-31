@@ -16,7 +16,7 @@ from jobcopilot_api.infra.llm import get_llm_client
 from jobcopilot_api.infra import project_live_preview
 from jobcopilot_api.infra.project_turn_notifications import ensure_turn_listener, subscribe
 from jobcopilot_api.infra.prompts import LoadedPrompt, render_user
-from jobcopilot_api.llm.tiers import ReasoningEffort, Tier
+from jobcopilot_api.llm.tiers import DEEPSEEK, EFFORTS, QWEN, ChatModel, ReasoningEffort, Tier
 from jobcopilot_api.services.billing_service import assert_can_spend
 from jobcopilot_api.services.project_backpressure import assert_queue_has_room
 from jobcopilot_api.settings import settings
@@ -25,6 +25,7 @@ TurnState = Literal["queued", "running", "pausing", "paused", "interrupted", "su
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_IMAGE_TOTAL = 8 * 1024 * 1024
 RUN_FIELDS = """id, turn_id, state, error, payload->>'content' AS content,
+    coalesce(payload->>'model','qwen3.8-flash') AS model, payload->>'reasoning_effort' AS reasoning_effort,
     coalesce(jsonb_array_length(payload->'images'),0) AS image_count"""
 SESSION_ACTIVITY = """JOIN LATERAL (
     SELECT id FROM project_session_events WHERE session_id=s.id ORDER BY id DESC LIMIT 1
@@ -35,7 +36,15 @@ class MessageInput(BaseModel):
     content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20000)]
 
 
+def available_models() -> list[ChatModel]:
+    models: list[ChatModel] = [QWEN]
+    if settings.deepseek_api_key or settings.llm_provider == "stub":
+        models.append(DEEPSEEK)
+    return models
+
+
 class TurnInput(BaseModel):
+    model: ChatModel = QWEN
     content: Annotated[str, StringConstraints(strip_whitespace=True, max_length=20000)] = ""
     turn_id: UUID
     mode: Literal["auto", "plan", "chat", "resume", "start", "answer", "finish"] = "chat"
@@ -47,6 +56,8 @@ class TurnInput(BaseModel):
 
     @model_validator(mode="after")
     def check_content(self):
+        if self.reasoning_effort is not None and self.reasoning_effort not in EFFORTS[self.model]:
+            raise ValueError("该模型不支持此推理强度")
         if not self.content and not self.images:
             raise ValueError("请输入消息或添加图片")
         if self.images and (self.interview_id or self.mode in ("start", "answer", "finish")):
@@ -90,6 +101,8 @@ class SessionMessage(BaseModel):
 
 
 class RunStatus(BaseModel):
+    model: ChatModel = QWEN
+    reasoning_effort: ReasoningEffort | None = None
     id: int
     turn_id: UUID
     state: TurnState
@@ -323,6 +336,8 @@ async def queue_turn(db: AsyncSession, project: int, session_id: int, payload: T
             raise HTTPException(409, "当前会话还有未完成的回复，请先恢复该回复或开启新会话")
         return await resolve_recovery(db, project, session_id, current, payload, recovery_prompt, owner)
 
+    if payload.model not in available_models():
+        raise HTTPException(422, "所选模型尚未配置，请切换模型")
     await assert_queue_has_room(db)
     created = await rows(db, f"""INSERT INTO project_turn_runs(session_id,turn_id,payload,state)
         VALUES (:id,:token,CAST(:payload AS jsonb),'queued')
@@ -356,7 +371,7 @@ async def resolve_recovery(db, project, session_id, current, payload, prompt, ow
         feature="project_chat", tier=Tier.CHEAP, user_id=owner, related_id=project,
         related_entity="project", trace_id=payload.turn_id.hex, system=prompt.system,
         user=render_user(prompt.user_template, context=json.dumps(context, ensure_ascii=False)),
-        response_schema=RecoveryIntent, reasoning_effort="none", prompt_version_id=prompt.id)
+        model=current["model"], response_schema=RecoveryIntent, reasoning_effort="none", prompt_version_id=prompt.id)
     if not isinstance(result.parsed, RecoveryIntent):
         raise HTTPException(502, "无法判断是否恢复，请重试")
 

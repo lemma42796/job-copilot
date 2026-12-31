@@ -13,6 +13,7 @@ from sqlalchemy import text
 from jobcopilot_api.infra.project_live_preview import Preview
 from jobcopilot_api.infra.llm import get_llm_client
 from jobcopilot_api.infra.prompts import LoadedPrompt
+from jobcopilot_api.llm.tiers import QWEN, ChatModel
 from jobcopilot_api.services.billing_service import assert_can_spend
 from jobcopilot_api.services.project_sessions import add_event, rows
 
@@ -40,6 +41,7 @@ class TurnRun:
     lease: UUID
     summary_prompt: LoadedPrompt
     steps: dict = field(default_factory=dict)
+    chat_model: ChatModel = QWEN
     preview: Preview = field(init=False)
 
     def __post_init__(self):
@@ -142,7 +144,7 @@ class TurnRun:
             if preview_field is not None:
                 options.update(on_token=stream_preview, on_stream_reset=reset_preview)
             result = await get_llm_client().complete(
-                feature="project_chat", tier=tier, user_id=self.owner, related_id=self.project_id,
+                feature="project_chat", model=self.chat_model, tier=tier, user_id=self.owner, related_id=self.project_id,
                 related_entity="project", trace_id=self.token.hex, system=system, user=user,
                 temperature=temperature, response_schema=schema, reasoning_effort=reasoning_effort,
                 prompt_version_id=prompt_version_id, max_tokens=max_tokens, **options)

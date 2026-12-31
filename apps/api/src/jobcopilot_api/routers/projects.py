@@ -14,6 +14,7 @@ from starlette.concurrency import run_in_threadpool
 from jobcopilot_api.infra import telemetry
 from jobcopilot_api.infra.auth import CurrentUserId
 from jobcopilot_api.infra.db import get_session, get_sessionmaker
+from jobcopilot_api.llm.tiers import ChatModel
 from jobcopilot_api.project_memory import PLAN_TEMPLATES, PROGRESS_NAME, PROJECT_GUIDE_V2
 from jobcopilot_api.services import project_sessions, project_vectors
 from jobcopilot_api.services.project_jobs import MAX_TARGETS, JobDescription, attach_jobs
@@ -63,6 +64,11 @@ async def owned_project(project_id: int, user_id: CurrentUserId, session: Sessio
 
 
 Project = Annotated[int, Depends(owned_project)]
+
+
+@router.get("/chat-models")
+async def chat_models(user_id: CurrentUserId) -> list[ChatModel]:
+    return project_sessions.available_models()
 
 
 @router.get("", response_model=list[ProjectItem])

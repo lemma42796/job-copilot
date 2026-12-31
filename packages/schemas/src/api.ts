@@ -145,6 +145,23 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/projects/chat-models": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Chat Models */
+        readonly get: operations["chat_models_api_projects_chat_models_get"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/projects": {
         readonly parameters: {
             readonly query?: never;
@@ -718,6 +735,14 @@ export interface components {
         };
         /** RunStatus */
         readonly RunStatus: {
+            /**
+             * Model
+             * @default qwen3.8-flash
+             * @enum {string}
+             */
+            readonly model: RunStatusModel;
+            /** Reasoning Effort */
+            readonly reasoning_effort?: RunStatusReasoning_effort | null;
             /** Id */
             readonly id: number;
             /**
@@ -873,6 +898,12 @@ export interface components {
         };
         /** TurnInput */
         readonly TurnInput: {
+            /**
+             * Model
+             * @default qwen3.8-flash
+             * @enum {string}
+             */
+            readonly model: TurnInputModel;
             /**
              * Content
              * @default
@@ -1176,6 +1207,38 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["SpendSummaryOut"];
+                };
+            };
+            /** @description Validation Error */
+            readonly 422: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    readonly chat_models_api_projects_chat_models_get: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: {
+                readonly authorization?: string | null;
+                readonly "x-user-id"?: string | null;
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Successful Response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": readonly PathsApiProjectsChatModelsGetResponses200ContentApplicationJson[];
                 };
             };
             /** @description Validation Error */
@@ -2326,9 +2389,25 @@ export interface operations {
         };
     };
 }
+export enum PathsApiProjectsChatModelsGetResponses200ContentApplicationJson {
+    qwen3_8_flash = "qwen3.8-flash",
+    deepseek_flash = "deepseek-flash"
+}
 export enum PathsApiProjectsProject_idSessionsSession_idTurnsRun_idActionPostParametersPathAction {
     pause = "pause",
     resume = "resume"
+}
+export enum RunStatusModel {
+    qwen3_8_flash = "qwen3.8-flash",
+    deepseek_flash = "deepseek-flash"
+}
+export enum RunStatusReasoning_effort {
+    none = "none",
+    low = "low",
+    medium = "medium",
+    xhigh = "xhigh",
+    high = "high",
+    max = "max"
 }
 export enum RunStatusState {
     queued = "queued",
@@ -2348,6 +2427,10 @@ export enum SessionMessageInterview_action {
     answer = "answer",
     finish = "finish"
 }
+export enum TurnInputModel {
+    qwen3_8_flash = "qwen3.8-flash",
+    deepseek_flash = "deepseek-flash"
+}
 export enum TurnInputMode {
     auto = "auto",
     plan = "plan",
@@ -2361,5 +2444,7 @@ export enum TurnInputReasoning_effort {
     none = "none",
     low = "low",
     medium = "medium",
-    xhigh = "xhigh"
+    xhigh = "xhigh",
+    high = "high",
+    max = "max"
 }

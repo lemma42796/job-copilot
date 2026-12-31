@@ -26,13 +26,14 @@ flowchart TD
     DB <-->|待投递任务与结果| Worker
     Worker <-->|发布与消费任务 ID| RabbitMQ
     Worker <-->|文本生成与向量化| Model["百炼 / Qwen"]
+    Worker <-->|项目对话| DeepSeek["DeepSeek V4.1 Flash"]
     Worker -->|快照与增量| Redis["Redis Streams"]
     Redis -->|断线续读| API
 ```
 
 ## 快速开始
 
-首次安装需 Docker Compose v2 和[百炼 API Key](https://bailian.console.aliyun.com/)。默认模型调用会将相关资料发送至百炼。
+首次安装需 Docker Compose v2 和[百炼 API Key](https://bailian.console.aliyun.com/)。默认模型调用会将相关资料发送至百炼。配置可选的 `JOBCOPILOT_DEEPSEEK_API_KEY` 后可在项目对话中选择 DeepSeek V4.1 Flash。选择后，本轮生成所需的项目资料、历史和图片会发送至 DeepSeek，向量化和精排仍使用百炼。
 
 > **旧版本升级**：迁移 `0039` 会永久删除 `jobs` 和 `job_events` 表。升级前先备份数据库，确认客户端已停用旧任务接口，停止旧生产者，用旧版 Worker 排空任务并归档死信，再停止旧 Worker。
 
@@ -50,6 +51,8 @@ docker compose up -d --wait postgres
 docker compose run --rm --no-deps -w /app/apps/api api alembic upgrade head
 docker compose up -d
 ```
+
+日常启动可在项目根目录执行 `./start.sh`，更新代码后用 `./start.sh --build` 重建镜像。macOS 下脚本按当前用户名读取登录钥匙串中的 `JobCopilot.JOBCOPILOT_DASHSCOPE_API_KEY` 和可选的 `JobCopilot.DEEPSEEK_API_KEY`、`JobCopilot.JOBCOPILOT_LANGFUSE_PUBLIC_KEY`、`JobCopilot.JOBCOPILOT_LANGFUSE_SECRET_KEY`。只使用 `.env` 时直接运行 `docker compose up -d`。
 
 打开[工作台](http://localhost:3000/login)注册并新建项目，在「项目资料」中添加岗位、简历和笔记，发送「开始模拟面试」。
 

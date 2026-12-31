@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { ArrowUp, Check, CircleAlert, LoaderCircle, Mic, Paperclip, Play, Square, X } from 'lucide-react';
-import { Select } from '@/components/ui/select';
+import { ModelPicker, turnSelection, type Picker } from './model-picker';
 import { API_BASE_URL, authHeaders, jsonFetch } from '@/lib/api';
 import { streamSse, type SseFrame } from '@/lib/sse';
 import type { components } from '@jobcopilot/schemas';
@@ -31,13 +31,6 @@ const chatActions = [
 
 const composerAction = 'flex h-10 shrink-0 items-center justify-center rounded-full bg-accent text-white enabled:hover:bg-accent-hover disabled:opacity-40';
 
-const effortLabels = { low: '低', medium: '中', xhigh: '高' } as const;
-const effortOptions = Object.entries(effortLabels).map(([value, label]) => ({ value, label }));
-export type ReasoningEffort = keyof typeof effortLabels;
-
-export function isReasoningEffort(value: string | null): value is ReasoningEffort {
-  return value !== null && Object.prototype.hasOwnProperty.call(effortLabels, value);
-}
 const statusLabels: Record<Run['state'], string> = {
   queued: '等待执行…',
   running: '正在生成回复…',
@@ -222,13 +215,12 @@ function VoiceResume({ onResume }: { onResume: (transcript: string) => void }) {
   </>;
 }
 
-export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort, onReasoningEffortChange,
+export function ProjectChat({ path, sessionsPath, sourcesReady, picker,
   onSessionStarted, onTurnFinished, onTurnOpen }: {
   path?: string;
   sessionsPath: string;
   sourcesReady: boolean;
-  reasoningEffort: ReasoningEffort;
-  onReasoningEffortChange: (effort: ReasoningEffort) => void;
+  picker: Picker;
   onSessionStarted: (session: SessionItem, open: boolean) => void;
   onTurnFinished: () => void;
   onTurnOpen: (open: boolean) => void;
@@ -246,7 +238,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   const imageInput = useRef<HTMLInputElement>(null);
   const readingRef = useRef(false);
   const actionRef = useRef(false);
-  const request = useRef<{ content: string; mode: Mode; images: Attachment[]; id: string } | null>(null);
+  const request = useRef<{ content: string; mode: Mode; images: Attachment[]; model: string; effort: string; id: string } | null>(null);
   const actionRevision = useRef(0);
   const mounted = useRef(false);
   const current = view?.run;
@@ -259,12 +251,14 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   const isPaused = state === 'paused' || state === 'pausing';
   const canResume = isPaused || state === 'interrupted';
   const open = isActive || canResume;
+  const selection = turnSelection(picker, open ? current : null);
   const showControl = isActive || (isPaused && !message.trim());
   const latestInterview = view?.messages.filter(item => item.interview_id).at(-1);
   const interview = latestInterview?.interview_action !== 'finish' ? latestInterview : undefined;
   const pending = state !== 'succeeded' ? current : undefined;
   const canAttach = !open && !interview && !action;
   const ready = !path || Boolean(view);
+  const canSend = ready && (open || picker.available);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
@@ -417,14 +411,15 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
   }
 
   async function send(content: string, mode: Mode, images = NO_ATTACHMENTS) {
-    if (!ready || (!content.trim() && !images.length) || actionRef.current || readingRef.current) return;
+    if (!canSend || (!content.trim() && !images.length) || actionRef.current || readingRef.current) return;
     if (open && (!canResume || images.length || mode !== 'auto')) return;
     if (images.length && !canAttach) return;
-    if (request.current?.content !== content || request.current.mode !== mode || request.current.images !== images) {
-      request.current = { content, mode, images, id: crypto.randomUUID() };
+    if (request.current?.content !== content || request.current.mode !== mode || request.current.images !== images ||
+        request.current.model !== selection.model || request.current.effort !== selection.effort) {
+      request.current = { content, mode, images, ...selection, id: crypto.randomUUID() };
     }
     const body = JSON.stringify({
-      content, mode, turn_id: request.current.id, reasoning_effort: reasoningEffort,
+      content, mode, turn_id: request.current.id, model: selection.model, reasoning_effort: selection.effort,
       interview_id: interview?.interview_id, reply_to: interview?.id,
       images: images.map(image => image.uri),
     });
@@ -486,6 +481,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
       </div>
     </div>
     <div className="mx-auto w-full max-w-3xl shrink-0 px-4 pb-5">
+      {!open && !picker.available && <p role="status" className="mb-2 text-sm text-muted">所选模型暂不可用，请切换模型。</p>}
       {connectionError && <p role="status" className="mb-2 text-sm text-muted">连接中断，正在重连…</p>}
       {(error || current?.error) && <p role="alert" className="mb-2 text-sm text-danger">{error || current?.error}</p>}
       {sourcesReady && !interview && !open && <div className="mb-3 space-y-2">
@@ -493,7 +489,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
         <div className="flex flex-wrap gap-2">
           {chatActions.map(item => <button key={item.mode} type="button"
             className="rounded-lg border border-border px-3 py-2 text-sm disabled:opacity-50"
-            disabled={Boolean(action) || !ready || readingImages} onClick={() => void send(item.content, item.mode)}>
+            disabled={Boolean(action) || !canSend || readingImages} onClick={() => void send(item.content, item.mode)}>
             {item.label}
           </button>)}
         </div>
@@ -524,7 +520,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
               void send(message, 'auto', attachments);
             }
           }} />
-        <div className="flex flex-wrap items-center justify-end gap-2">
+        <div className="relative flex flex-wrap items-center justify-end gap-2 max-sm:gap-1">
           {canAttach && <>
             <input ref={imageInput} type="file" accept={imageTypes.join(',')} multiple hidden onChange={event => {
               const files = Array.from(event.target.files ?? []);
@@ -535,9 +531,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
               aria-label="添加图片" title="添加图片，也可直接粘贴截图" disabled={readingImages || attachments.length >= 3}
               onClick={() => imageInput.current?.click()}><Paperclip size={19} /></button>
           </>}
-          <Select label="思考强度" showLabel value={reasoningEffort} options={effortOptions}
-            disabled={open || Boolean(action)} className="rounded-full border-transparent bg-input text-sm font-medium"
-            onValueChange={value => { if (isReasoningEffort(value)) onReasoningEffortChange(value); }} />
+          <ModelPicker picker={picker} selection={selection} disabled={open || Boolean(action)} />
           {canResume && !action && <VoiceResume onResume={text => void send(text, 'auto')} />}
           {showControl ? <button type="button" aria-label={isPaused ? '继续' : '暂停思考'}
             title={isPaused ? '继续' : '暂停思考'}
@@ -546,7 +540,7 @@ export function ProjectChat({ path, sessionsPath, sourcesReady, reasoningEffort,
             {isPaused ? <Play size={16} fill="currentColor" /> : <Square size={14} fill="currentColor" />}
           </button> : <button type="submit" aria-label="发送" title="发送"
             className={composerAction + ' w-10'}
-            disabled={!ready || (!message.trim() && !attachments.length) || Boolean(action) || readingImages}><ArrowUp size={20} /></button>}
+            disabled={!canSend || (!message.trim() && !attachments.length) || Boolean(action) || readingImages}><ArrowUp size={20} /></button>}
         </div>
       </form>
     </div>
