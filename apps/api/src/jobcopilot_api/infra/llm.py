@@ -9,6 +9,8 @@ Non-billable logs and exact cache hits publish to a separate durable queue.
 
 from __future__ import annotations
 
+import httpx
+
 from jobcopilot_api.infra.db import get_sessionmaker
 from jobcopilot_api.infra.redis_client import close_redis
 from jobcopilot_api.llm.admission import get_llm_admission_gate
@@ -22,6 +24,7 @@ from jobcopilot_api.llm.write_buffer import WriteBuffer
 from jobcopilot_api.settings import settings
 
 _quota: Quota | None = None
+_rerank_client: httpx.AsyncClient | None = None
 _buffer: WriteBuffer | None = None
 
 
@@ -38,8 +41,11 @@ def get_llm_buffer() -> WriteBuffer | None:
 
 
 async def close_llm() -> None:
-    global _buffer
+    global _buffer, _rerank_client
     reset_client()
+    if _rerank_client is not None:
+        await _rerank_client.aclose()
+        _rerank_client = None
     if _buffer is not None:
         await _buffer.close()
         _buffer = None
@@ -65,11 +71,22 @@ def _build_default_provider() -> Provider:
     return DashscopeProvider(api_key=settings.dashscope_api_key)
 
 
-def _build_default_client() -> LLMClient:
+def get_rerank_client() -> httpx.AsyncClient:
+    global _rerank_client
+    if _rerank_client is None:
+        _rerank_client = httpx.AsyncClient(base_url=settings.dashscope_origin, timeout=30)
+    return _rerank_client
+
+
+def get_quota() -> Quota | None:
     global _quota
-    provider = _build_default_provider()
     if settings.llm_redis_url and _quota is None:
         _quota = Quota()
+    return _quota
+
+
+def _build_default_client() -> LLMClient:
+    provider = _build_default_provider()
     sessionmaker = get_sessionmaker()
     logger: CallLogger = DBCallLogger(sessionmaker, buffer=_buffer)
     cache_store: CacheStore = (
@@ -80,7 +97,7 @@ def _build_default_client() -> LLMClient:
     return BaseLLMClient(
         provider=provider,
         meter_requests=True,
-        quota=_quota,
+        quota=get_quota(),
         logger=logger,
         cache_store=cache_store,
         concurrency_gate_factory=get_llm_admission_gate,

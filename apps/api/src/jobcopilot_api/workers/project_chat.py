@@ -111,7 +111,7 @@ async def execute(run: TurnRun, row: dict, prompts, text_pool: ProjectTextPool, 
                 messages = await project_interview.conduct(db, run, payload, prompts[("project_chat", "v1.2.2")])
             else:
                 messages = await project_agent.respond(db, run, payload.content, payload.mode,
-                    prompts[("project_chat", "v1.6.1")], reasoning_effort=payload.reasoning_effort,
+                    prompts[("project_chat", "v1.7.0")], reasoning_effort=payload.reasoning_effort,
                     images=payload.images, text_pool=text_pool)
             # 回复、项目记忆和回合终态在同一事务中提交。
             assistant = messages[-1]

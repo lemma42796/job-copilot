@@ -13,7 +13,7 @@ from jobcopilot_api.infra.project_text_pool import ProjectTextPool
 from jobcopilot_api.infra.prompts import LoadedPrompt
 from jobcopilot_api.llm.tiers import ReasoningEffort, Tier
 from jobcopilot_api.project_memory import PLAN_TEMPLATES, PROGRESS_NAME, PROGRESS_TEMPLATE
-from jobcopilot_api.services import project_search, project_vectors
+from jobcopilot_api.services import project_rag, project_search, project_vectors
 from jobcopilot_api.services.project_context import fit_prompt, session_history
 from jobcopilot_api.services.project_jobs import JobDescription, attach_jobs
 from jobcopilot_api.services.project_search import ListFiles, ReadSection, SearchNotes, SemanticSearch, excerpt
@@ -36,6 +36,7 @@ class Decision(VisibleOutput):
     list_files: ListFiles | None = None
     search_notes: SearchNotes | None = None
     semantic_search: SemanticSearch | None = None
+    rag_search: SemanticSearch | None = None
     edits: list[Edit] = Field(default_factory=list, max_length=24)
     save_jobs: list[JobDescription] = Field(default_factory=list, max_length=5)
     reply: str = ""
@@ -215,6 +216,9 @@ async def respond(
         if decision.semantic_search:
             requests.append(("semantic_search", decision.semantic_search,
                 lambda q: project_vectors.semantic_search(db, project, owner, q, text_pool=text_pool)))
+        if decision.rag_search:
+            requests.append(("rag_search", decision.rag_search,
+                lambda q: project_rag.rag_search(db, project, owner, q, revision=state["revision"], text_pool=text_pool)))
 
         if decision.reply.strip() and all(tool_key(name, req) in seen_tools for name, req, _ in requests):
             try:
@@ -258,7 +262,7 @@ async def respond(
                     consulted.add(req.name)
             elif name == "search_notes" and isinstance(found, list) and (req.name is None or req.name in note_names):
                 consulted.add(name)
-            elif name == "semantic_search":
+            elif name in ("semantic_search", "rag_search"):
                 consulted.update(m["name"] for m in found["matches"] if m["name"] in note_names)
         if observations:
             context.pop("repeated_tools", None)

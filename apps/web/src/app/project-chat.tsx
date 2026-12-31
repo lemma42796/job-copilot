@@ -55,6 +55,7 @@ const toolLabels = new Map([
   ['list_files', '查看文件列表'],
   ['search_notes', '检索项目资料'],
   ['semantic_search', '语义检索项目资料'],
+  ['rag_search', '混合检索项目资料'],
 ]);
 
 function ToolActivity({ tool, tool_state: state }: ToolStatus) {

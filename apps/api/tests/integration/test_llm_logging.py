@@ -507,3 +507,154 @@ async def test_buffer_concurrent_hits_and_lost_commit_ack(sessionmaker_, monkeyp
             "SELECT hit_count FROM llm_response_cache WHERE cache_key=:key"
         ), {"key": key}) == 6
         assert await db.scalar(sa.text("SELECT count(*) FROM llm_calls WHERE cached")) == 6
+
+
+@pytest.mark.integration
+async def test_rag_scope_index_and_settlement(funded_user, sessionmaker_, monkeypatch):
+    from decimal import Decimal
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from fastapi import HTTPException
+
+    from jobcopilot_api.llm.embedders import DummyEmbedder
+    from jobcopilot_api.services import model_billing, project_vectors, reranker
+    from jobcopilot_api.services.project_rag import rag_search
+    from jobcopilot_api.services.project_search import SearchNotes, SemanticSearch, search_notes
+
+    monkeypatch.setattr(project_vectors, "get_embedder", DummyEmbedder)
+    monkeypatch.setattr(reranker.settings, "llm_provider", "dashscope")
+    monkeypatch.setattr(reranker.settings, "dashscope_api_key", "test")
+    monkeypatch.setattr(reranker, "get_quota", lambda: None)
+    client = AsyncMock()
+    client.post.return_value = httpx.Response(200, json={
+        "usage": {"total_tokens": 1000}, "results": [{"index": 1}, {"index": 0}],
+    })
+    monkeypatch.setattr(reranker, "get_rerank_client", lambda: client)
+    async with sessionmaker_() as db:
+        project, other = (await db.scalars(sa.text("""
+            INSERT INTO projects(user_id,name) VALUES (:u,'one'), (:u,'two') RETURNING id
+        """), {"u": funded_user})).all()
+        await db.execute(sa.text("""
+            INSERT INTO project_documents(project_id,name,content) VALUES
+                (:p,'a.md',:source), (:other,'a.md','消息跨项目')
+        """), {"p": project, "other": other,
+               "source": "# 目标\n消息确认\n## 补发\n消息重发\n# 其他\n消息越界"})
+        await db.commit()
+        req = SemanticSearch(query="消息", name="a.md", heading="目标")
+        with pytest.raises(HTTPException) as exc:
+            await rag_search(db, project, -1, req, revision=0)
+        assert exc.value.status_code == 404
+        with pytest.raises(HTTPException) as exc:
+            await rag_search(db, project, funded_user, req, revision=1)
+        assert exc.value.status_code == 409
+        await search_notes(db, project, funded_user, SearchNotes(groups=[["消息"]]))
+        client.post.assert_not_awaited()
+
+        result = await rag_search(db, project, funded_user, req, revision=0)
+        assert result["vector_status"] == "indexing"
+        assert result["ranking"] == "rerank"
+        sent = client.post.await_args.kwargs["json"]["documents"]
+        assert sent == ["# 目标\n消息确认", "## 补发\n消息重发"]
+        assert [m["excerpt"] for m in result["matches"]] == sent[::-1]
+        call_id = await db.scalar(sa.text("""
+            SELECT id FROM llm_calls WHERE user_id=:u AND feature='rerank' AND billing_status='charged'
+        """), {"u": funded_user})
+        assert call_id is not None
+        assert not await model_billing.settle(call_id)
+        assert (await db.scalars(sa.text("""
+            SELECT amount_cny FROM balance_transactions WHERE llm_call_id=:id
+        """), {"id": call_id})).all() == [Decimal("-0.000500")]
+
+        # 只为原版本补齐向量。向量不可用时仍有关键词，换版后不得复用原片段。
+        await db.execute(sa.text("""
+            UPDATE project_index_chunks SET embedding=CAST(:v AS vector)
+            WHERE task_id IN (SELECT t.id FROM project_index_tasks t
+                JOIN project_documents d ON t.document_id=d.id WHERE d.project_id=:p)
+        """), {"p": project, "v": str([1] * 1024)})
+        await db.commit()
+        monkeypatch.setattr(reranker.settings, "dashscope_api_key", "")
+        embed = AsyncMock(side_effect=ValueError("unavailable"))
+        monkeypatch.setattr(project_vectors, "embed_query_cached", embed)
+        result = await rag_search(db, project, funded_user, req, revision=0)
+        assert result["vector_status"] == "unavailable"
+        assert [m["excerpt"] for m in result["matches"]] == sent
+        embed.side_effect = None
+        embed.return_value = await DummyEmbedder().embed(["消息"])
+        result = await rag_search(db, project, funded_user, req, revision=0)
+        assert [m["vector_rank"] for m in result["matches"]] == [1, 2]
+        await db.execute(sa.text("""
+            UPDATE project_documents SET version=version+1,content='# 目标 消息新版' WHERE project_id=:p
+        """), {"p": project})
+        await db.execute(sa.text("UPDATE projects SET revision=revision+1 WHERE id=:p"), {"p": project})
+        await db.commit()
+        result = await rag_search(db, project, funded_user, SemanticSearch(query="消息", name="a.md"), revision=1)
+        assert [m["excerpt"] for m in result["matches"]] == ["# 目标 消息新版"]
+        assert result["vector_status"] == "indexing"
+        client.post.assert_awaited_once()
+
+
+@pytest.mark.integration
+async def test_rag_project_scope(funded_user, sessionmaker_, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from fastapi import HTTPException
+
+    from jobcopilot_api.llm.embedders import DummyEmbedder
+    from jobcopilot_api.services import project_rag, project_vectors
+    from jobcopilot_api.services.project_search import SemanticSearch
+
+    monkeypatch.setattr(project_vectors, "get_embedder", DummyEmbedder)
+    embed = AsyncMock(return_value=await DummyEmbedder().embed(["消息"]))
+    monkeypatch.setattr(project_vectors, "embed_query_cached", embed)
+    monkeypatch.setattr(project_rag, "rerank", AsyncMock(return_value=None))
+    async with sessionmaker_() as db:
+        project, other = (await db.scalars(sa.text("""
+            INSERT INTO projects(user_id,name) VALUES (:u,'all'), (:u,'other') RETURNING id
+        """), {"u": funded_user})).all()
+        req = SemanticSearch(query="消息")
+        search = project_rag.rag_search
+        assert (await search(db, project, funded_user, req, revision=0))["status"] == "empty_scope"
+        await db.execute(sa.text("""
+            INSERT INTO project_documents(project_id,name,content) VALUES
+                (:p,'a.md',:a), (:p,'b.md',:b), (:p,'c.md','幂等性设计'), (:other,'d.md','消息跨项目')
+        """), {"p": project, "other": other, "a": "# 确认\n消息确认\n# 共用\n消息重发",
+               "b": "# 共用\n消息重发\n# 队列\n消息积压"})
+        await db.commit()
+        with pytest.raises(HTTPException) as exc:
+            await search(db, project, -1, req, revision=0)
+        assert exc.value.status_code == 404
+        with pytest.raises(HTTPException) as exc:
+            await search(db, project, funded_user, req, revision=1)
+        assert exc.value.status_code == 409
+        assert (await project_vectors.semantic_search(db, project, funded_user, req))["status"] == "scope_required"
+        section = SemanticSearch(query="消息", heading="共用")
+        assert (await search(db, project, funded_user, section, revision=0))["status"] == "ambiguous_section"
+        section = SemanticSearch(query="消息", heading="确认")
+        first = await search(db, project, funded_user, section, revision=0)
+        assert [m["excerpt"] for m in first["matches"]] == ["# 确认\n消息确认"]
+        for _ in range(2):
+            result = await search(db, project, funded_user, req, revision=0)
+            assert result["vector_status"] == "indexing"
+            assert sorted(m["name"] for m in result["matches"]) == ["a.md", "a.md", "b.md"]
+        embed.assert_not_awaited()
+        counts = (await db.execute(sa.text("""
+            SELECT d.name,count(*) FROM project_index_chunks c JOIN project_index_tasks t ON t.id=c.task_id
+            JOIN project_documents d ON d.id=t.document_id WHERE d.project_id IN (:p,:other)
+            GROUP BY d.name ORDER BY d.name
+        """), {"p": project, "other": other})).all()
+        assert counts == [("a.md", 2), ("b.md", 2), ("c.md", 1)]
+        await db.execute(sa.text("""
+            UPDATE project_index_chunks SET embedding=CAST(:v AS vector)
+            WHERE task_id IN (SELECT t.id FROM project_index_tasks t
+                JOIN project_documents d ON t.document_id=d.id WHERE d.project_id=:p)
+        """), {"p": project, "v": str([1] * 1024)})
+        await db.commit()
+        result = await search(db, project, funded_user, req, revision=0)
+        embed.assert_awaited_once_with("消息", user_id=funded_user)
+        assert result["vector_status"] == "ready"
+        assert len(result["matches"]) == 4
+        semantic = next(m for m in result["matches"] if m["name"] == "c.md")
+        assert semantic["lexical_rank"] is None and semantic["vector_rank"] is not None
+        narrowed = await search(db, project, funded_user, section, revision=0)
+        assert [m["excerpt"] for m in narrowed["matches"]] == ["# 确认\n消息确认"]
