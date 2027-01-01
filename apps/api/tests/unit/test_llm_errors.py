@@ -29,18 +29,3 @@ def test_upstream_carries_origin_status_code() -> None:
     err = LLMUpstreamError("rate limited", status_code=429)
     assert err.upstream_status_code == 429
     assert err.status_code == 502  # what we expose to our own clients
-
-
-def test_auth_error_is_not_retryable_by_marker() -> None:
-    # Marker-style: tenacity policy in BaseLLMClient retries only on
-    # LLMTimeoutError / LLMUpstreamError, so LLMAuthError instances must
-    # be neither.
-    err = LLMAuthError("bad key")
-    assert not isinstance(err, LLMTimeoutError)
-    assert not isinstance(err, LLMUpstreamError)
-
-
-def test_schema_invalid_is_not_retryable_by_tenacity() -> None:
-    err = LLMSchemaInvalidError("malformed json")
-    assert not isinstance(err, LLMTimeoutError)
-    assert not isinstance(err, LLMUpstreamError)

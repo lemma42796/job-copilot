@@ -5,7 +5,7 @@ metadata:
 spec:
   scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: worker}
   minReplicas: 2
-  maxReplicas: 4
+  maxReplicas: 5
   metrics:
     - type: External
       external:

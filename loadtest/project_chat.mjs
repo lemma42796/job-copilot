@@ -10,12 +10,21 @@ import { Worker } from 'node:worker_threads';
 import { readSseFrames } from '../apps/web/src/lib/sse-frames.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const rabbitHA = process.env.PROJECT_CHAT_RABBITMQ_HA === '1';
-const composeArgs = [
-  'compose', '-p', rabbitHA ? 'jobcopilot-rabbit-ha-loadtest' : 'jobcopilot-project-chat-loadtest',
-  '-f', 'docker-compose.yml', '-f', 'loadtest/project_chat.compose.yml',
-  ...(rabbitHA ? ['-f', 'docker/rabbitmq.compose.yml'] : []),
-];
+let rabbitHA;
+let composeArgs;
+
+function selectStack() {
+  const override = process.env.PROJECT_CHAT_RABBITMQ_HA;
+  rabbitHA = override === undefined
+    ? docker(['compose', 'config', '--services']).split(/\s+/).includes('rabbitmq-2')
+    : override === '1';
+  composeArgs = [
+    'compose', '-p', rabbitHA ? 'jobcopilot-rabbit-ha-loadtest' : 'jobcopilot-project-chat-loadtest',
+    '-f', 'docker-compose.yml', '-f', 'loadtest/project_chat.compose.yml',
+    ...(rabbitHA ? ['-f', 'docker/rabbitmq.compose.yml'] : []),
+  ];
+}
+
 const api = 'http://127.0.0.1:18000/api';
 const web = 'http://localhost:13000';
 const prefix = '[project-chat-loadtest]';
@@ -26,19 +35,19 @@ const terminalStates = new Set(['succeeded', 'failed', 'paused', 'interrupted'])
 
 const help = `用法：node loadtest/project_chat.mjs <up|run|probe|rabbit-bench|down> [参数]
   up      构建并启动独立 Compose 环境，执行 Alembic 迁移
-          PROJECT_CHAT_RABBITMQ_HA=1 使用独立的三节点仲裁队列环境，up/run/down 均须设置
-          PROJECT_CHAT_APIS 默认 2，PROJECT_CHAT_WORKERS 默认 4，PROJECT_CHAT_STUB_LATENCY_S 默认 2 秒
-          PROJECT_CHAT_WORKER_CONCURRENCY 默认 200（兼容旧变量 PROJECT_CHAT_PREFETCH）
-          Worker 的模型与 stub 并发默认跟随此值，可用 PROJECT_CHAT_MODEL_CONCURRENCY
-          和 PROJECT_CHAT_STUB_CONCURRENCY 分别覆盖
+          RabbitMQ 默认跟随主 Compose，指定 PROJECT_CHAT_RABBITMQ_HA=0 或 1 可单独对照
+          副本数和并发继承主 Compose，使用相同的 JOBCOPILOT_API_REPLICAS、
+          JOBCOPILOT_WORKER_REPLICAS、JOBCOPILOT_JOB_WORKER_CONCURRENCY 和
+          JOBCOPILOT_LLM_MAX_CONCURRENCY。PROJECT_CHAT_STUB_LATENCY_S 默认 2 秒
   run     按固定到达率逐档压测，任一门槛触发即停止
           主机 CPU 或内存压力达到门槛时停止发压和专用 API、Worker
           --scenario notes          notes 查笔记（默认），direct 空项目直接回答
+          --profile fixed           固定基准（默认），notes 可选 qwen 或 deepseek 回放实测样本
           --seconds 30              每档按固定速率持续发送的秒数
           --start-rate 16           起始速率（任务/秒）
           --rate-step 1             每档增加的任务/秒，省略时翻倍
-          --max-rate 128            最高到达率
-          --expect-prefetch 200     核对 RabbitMQ 上每个项目对话消费者的 Prefetch
+          --max-rate 128            最高到达率，deepseek 默认 400，其余默认 128
+          --expect-prefetch 450     核对 RabbitMQ 上每个项目对话消费者的 Prefetch
           --first-visible-ms 10000  首个可见 SSE 文本 P95 上限
           --completion-ms 30000     从实际提交到 SSE 成功终态的 P95 上限
           --max-queue-growth 5       最后一段相比中段允许增加的平均排队数
@@ -106,15 +115,23 @@ function startStack() {
   compose(['up', '-d', '--wait', '--wait-timeout', '180', 'nginx', 'api', 'worker'], live);
 }
 
-function stackSettings() {
+function stackSettings(model = 'qwen3.8-flash') {
   const settingsCode = `
 import json
 from jobcopilot_api.settings import settings
 
 keys = """env llm_provider stub_project_chat_loadtest llm_cache_enabled llm_max_concurrency
           stub_latency_s stub_max_concurrency job_worker_concurrency job_queue_name rabbitmq_queue_type
-          job_poll_interval_s job_sse_idle_timeout_s db_pool_size db_max_overflow""".split()
-print(json.dumps({key: getattr(settings, key) for key in keys}))
+          job_poll_interval_s job_sse_idle_timeout_s queue_high_watermark db_pool_size db_max_overflow""".split()
+config = {key: getattr(settings, key) for key in keys}
+config["quota"] = next(
+    ({"group": name, **group.model_dump(exclude_none=True)}
+     for name, group in settings.llm_quota_groups.items() if ${JSON.stringify(model)} in group.models),
+    {"rpm": settings.llm_rpm, "tpm": settings.llm_tpm},
+)
+config["quota"]["warmup_s"] = settings.llm_warmup_seconds
+config["quota"]["lease_s"] = settings.llm_quota_lease_seconds
+print(json.dumps(config))
 `;
   function readService(service) {
     const ids = compose(['ps', '-q', '--status', 'running', service]).split(/\s+/).filter(Boolean);
@@ -128,13 +145,34 @@ print(json.dumps({key: getattr(settings, key) for key in keys}))
       return { container: id.slice(0, 12), ...settings };
     });
   }
+  // Only compare capacity settings. Never emit the rendered environment or credentials.
+  const base = JSON.parse(docker(['compose', 'config', '--format', 'json'])).services;
+  function checkCapacity(service, instances, fields) {
+    const expected = base[service];
+    if (instances.length !== Number(expected.deploy.replicas)) {
+      throw new Error(service + ' 副本数与主 Compose 不一致，请重建压测环境');
+    }
+    for (const field of fields) {
+      const value = Number(expected.environment['JOBCOPILOT_' + field.toUpperCase()]);
+      if (instances.some(instance => instance[field] !== value)) {
+        throw new Error(service + ' ' + field + ' 与主 Compose 不一致，请重建压测环境');
+      }
+    }
+  }
   const apis = readService('api');
+  const common = ['llm_max_concurrency', 'db_pool_size', 'db_max_overflow'];
+  checkCapacity('api', apis, [...common, 'queue_high_watermark']);
   if (compose(['port', 'nginx', '8000']) !== '127.0.0.1:18000') {
     throw new Error('专用 API 未监听 127.0.0.1:18000，请重新执行 up');
   }
-  const workers = readService('worker').map(({ job_worker_concurrency, ...settings }) => ({
+  const workerInstances = readService('worker');
+  checkCapacity('worker', workerInstances, [...common, 'job_worker_concurrency']);
+  const workers = workerInstances.map(({ job_worker_concurrency, ...settings }) => ({
     ...settings, prefetch: job_worker_concurrency,
   }));
+  if (new Set([...apis, ...workers].map(s => JSON.stringify(s.quota))).size !== 1) {
+    throw new Error('API 和 Worker 的模型配额配置不一致');
+  }
   const settings = workers.map(({ container, ...config }) => config);
   if (new Set(settings.map(config => JSON.stringify(config))).size !== 1) {
     throw new Error('Worker 参数不一致，请重新启动压测环境');
@@ -143,7 +181,14 @@ print(json.dumps({key: getattr(settings, key) for key in keys}))
     WHERE EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='project_turn_runs'::regclass
       AND attname='preview' AND NOT attisdropped);`);
   if (!migration) throw new Error('数据库缺少项目对话 SSE 迁移，请先执行 up');
-  return { migration, api: apis[0], api_count: apis.length, worker_count: workers.length, worker: settings[0] };
+  const taskSlots = workers.reduce((sum, w) => sum + w.prefetch, 0);
+  const modelSlots = workers.reduce((sum, w) => sum + Math.min(w.prefetch, w.llm_max_concurrency), 0);
+  const activeLimit = Math.min(...apis.map(a => a.queue_high_watermark));
+  if (workers.some(w => w.stub_max_concurrency < Math.min(w.prefetch, w.llm_max_concurrency))) {
+    throw new Error('模拟模型并发低于 Worker 可用并发，请核对 JOBCOPILOT_STUB_MAX_CONCURRENCY');
+  }
+  return { migration, task_slots: taskSlots, worker_model_slots: modelSlots, active_limit: activeLimit,
+    api: apis[0], api_count: apis.length, worker_count: workers.length, worker: settings[0] };
 }
 
 function brokerPrefetch(stack, expectedPrefetch) {
@@ -179,7 +224,8 @@ async function createFixture(signal = new AbortController().signal, scenario = s
   }
   const { access_token: token } = await post('/auth/register', { email, password, name: '项目对话压测' });
   const { id: project } = await post('/projects', { name: `项目对话压测 ${tag.slice(0, 8)}` }, token);
-  if (scenario === scenarios.notes) await post(`/projects/${project}/documents`, {
+  if (scenario.document) await post(`/projects/${project}/documents`, scenario.document, token);
+  else if (scenario === scenarios.notes) await post(`/projects/${project}/documents`, {
     name: fixtureFile, content: `# 队列\n\n${fixtureKeyword}：消息由 Worker 消费，执行进度通过 SSE 返回。\n`,
   }, token);
   return { email, password, token, project, scenario };
@@ -207,13 +253,31 @@ const scenarios = {
   },
 };
 
+function workload({ scenario, profile }) {
+  if (profile === 'fixed') return scenarios[scenario];
+  const data = JSON.parse(readFileSync(new URL(
+    '../apps/api/src/jobcopilot_api/llm/providers/project_chat_samples.json', import.meta.url), 'utf8'));
+  return { ...data[profile], profile, document: data.document, message: data.message };
+}
+
+function expectations(scenario) {
+  const fixed = [...(scenario.tools ?? []).map(name => ({ tools: [{ name }] })), { tools: [] }];
+  return (scenario.samples ?? [{ calls: fixed }]).map(({ calls }) => ({
+    steps: calls.flatMap(call => ['AssistantMessage', ...call.tools.flatMap(({ name }) => [`start:${name}`, name])]),
+    count: calls.length,
+    usage: scenario.samples && calls.map(c => [c.tokens_in, c.cached_tokens, c.tokens_out]),
+  }));
+}
+
 function auditStage(project, sessions, scenario) {
-  const expectedEvents = ['AssistantMessage'];
-  for (const tool of scenario.tools) expectedEvents.push(`start:${tool}`, tool, 'AssistantMessage');
+  const expected = expectations(scenario);
   const rows = JSON.parse(sql(`
-WITH runs AS (
-  SELECT r.* FROM project_turn_runs r JOIN project_sessions s ON s.id=r.session_id
-  WHERE s.project_id=:project AND s.id BETWEEN :first AND :last
+WITH scheduled AS (
+  -- 按预建会话分配样本，漏发和提交失败都不能改变后续任务的序号。
+  SELECT id, :'expected'::jsonb -> (((row_number() OVER (ORDER BY id) - 1) % :cycle)::int) AS sample
+  FROM project_sessions WHERE project_id=:project AND id BETWEEN :first AND :last
+), runs AS (
+  SELECT r.*, s.sample FROM project_turn_runs r JOIN scheduled s ON s.id=r.session_id
 ), observed AS (
   SELECT e.run_id, jsonb_agg(
     CASE WHEN e.kind='model_result' THEN e.data->>'schema'
@@ -230,7 +294,8 @@ WITH runs AS (
                    'succeeded','failed','paused','interrupted')
   GROUP BY e.run_id
 ), calls AS (
-  SELECT trace_id, count(*) AS total, count(*) FILTER (WHERE success AND NOT cached) AS uncached,
+  SELECT trace_id, count(*) AS total, count(*) FILTER (WHERE success AND NOT cached AND l.model=:'model') AS uncached,
+    jsonb_agg(jsonb_build_array(l.tokens_in,l.cached_tokens,l.tokens_out) ORDER BY l.id) AS usage,
     count(*) FILTER (WHERE (l.billing_status='charged' AND l.cost_cny>0 AND b.amount_cny=-l.cost_cny)
       OR (l.billing_status='released' AND l.cost_cny=0 AND b.id IS NULL)) AS settled
   FROM llm_calls l LEFT JOIN balance_transactions b ON b.llm_call_id=l.id
@@ -242,14 +307,16 @@ SELECT coalesce(json_agg(json_build_object(
   'queued_at_ms', extract(epoch FROM o.queued_at) * 1000,
   'started_at_ms', extract(epoch FROM o.started_at) * 1000,
   'queue_exit_at_ms', extract(epoch FROM least(o.started_at, o.terminal_at)) * 1000,
-  'verified', coalesce(r.published AND r.state='succeeded' AND o.steps=:'expected'::jsonb
+  'verified', coalesce(r.published AND r.state='succeeded'
+    AND o.steps=(r.sample->'steps') AND c.total=(r.sample->>'count')::int
+    AND (r.sample->'usage' IS NULL OR c.usage=(r.sample->'usage'))
     AND o.started_at >= o.queued_at
-    AND o.claims=1 AND o.replies=1 AND c.total=:calls AND c.uncached=:calls AND c.settled=:calls, false)
+    AND o.claims=1 AND o.replies=1 AND c.uncached=c.total AND c.settled=c.total, false)
 )), '[]'::json)
 FROM runs r LEFT JOIN observed o ON o.run_id=r.id
 LEFT JOIN calls c ON c.trace_id=replace(r.turn_id::text, '-', '');`, {
-    project, first: sessions[0], last: sessions.at(-1), calls: scenario.tools.length + 1,
-    expected: JSON.stringify(expectedEvents),
+    project, first: sessions[0], last: sessions.at(-1), model: scenario.model ?? 'qwen3.8-flash',
+    expected: JSON.stringify(expected), cycle: expected.length,
   }));
   return new Map(rows.map(row => [row.session, row]));
 }
@@ -268,8 +335,10 @@ async function sampleTurn({ project, token, scenario }, session, scheduled, time
     const submitted = await fetch(path, {
       ...request, method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        content: `${scenario.message} 样本 ${index}`,
-        model: 'qwen3.8-flash', turn_id: randomUUID(), reasoning_effort: 'medium',
+        content: scenario.samples
+          ? `${prefix} [replay] ${scenario.profile} ${index % scenario.samples.length} ${scenario.message} 样本 ${index}`
+          : `${scenario.message} 样本 ${index}`,
+        model: scenario.model ?? 'qwen3.8-flash', turn_id: randomUUID(), reasoning_effort: scenario.effort ?? 'medium',
       }),
     });
     if (performance.now() >= deadline) return { ...sample, outcome: 'timeout_submit' };
@@ -511,7 +580,8 @@ function recordResourcePeak(peaks, sample) {
 }
 
 async function run(options) {
-  const stack = stackSettings();
+  const scenario = workload(options);
+  const stack = stackSettings(scenario.model);
   const broker = brokerPrefetch(stack, options['expect-prefetch']);
   const active = sql(`SELECT count(*) FROM project_turn_runs WHERE state IN ('queued','running','pausing');`);
   if (Number(active)) throw new Error(`环境有 ${active} 个未结束的 Agent 任务，等待清空后再开始`);
@@ -543,14 +613,18 @@ async function run(options) {
   try {
     await once(guard, 'message', { signal });
     signal.throwIfAborted();
-    const fixture = await createFixture(signal, scenarios[options.scenario]);
+    const fixture = await createFixture(signal, scenario);
     report('benchmark_setup', {
       project: fixture.project, stack, broker, options,
       assumptions: '首字门槛从计划发送计时，完整任务耗时从实际提交计时。排队从数据库写入待执行记录到 Worker 开始执行，待执行任务数从首条登记起按发压时长分三段统计。',
       scenario: options.scenario,
       message: fixture.scenario.message,
       tools: fixture.scenario.tools,
-      expected_model_requests_per_task: fixture.scenario.tools.length + 1,
+      model: scenario.model ?? 'qwen3.8-flash', reasoning_effort: scenario.effort ?? 'medium',
+      expected_model_requests_per_task: scenario.samples
+        ? scenario.samples.reduce((sum, sample) => sum + sample.calls.length, 0) / scenario.samples.length
+        : scenario.tools.length + 1,
+      replay_cycle: scenario.samples?.map(sample => sample.calls),
     });
     const step = options['rate-step'];
     for (let rate = options['start-rate']; ; rate = Math.min(step ? rate + step : rate * 2, options['max-rate'])) {
@@ -596,6 +670,7 @@ async function main() {
     options: {
       help: { type: 'boolean', short: 'h' },
       scenario: { type: 'string' },
+      profile: { type: 'string' },
       ...Object.fromEntries(Object.keys(runDefaults).map(key => [key, { type: 'string' }])),
     },
   });
@@ -605,6 +680,7 @@ async function main() {
       || (command !== 'run' && Object.keys(values).length)) {
     throw new Error('参数无效，使用 --help 查看用法');
   }
+  selectStack();
   if (command === 'up') return startStack();
   if (command === 'down') return compose(['down', '--volumes'], { live: true, timeout: 120000 });
   if (command === 'rabbit-bench') {
@@ -620,9 +696,13 @@ async function main() {
       email, password, message: scenarios.notes.message,
     });
   }
-  const { scenario = 'notes', ...numeric } = values;
+  const { scenario = 'notes', profile = 'fixed', ...numeric } = values;
   if (!Object.hasOwn(scenarios, scenario)) throw new Error('--scenario 仅支持 notes 或 direct');
-  const options = { ...runDefaults, scenario };
+  if (!['fixed', 'qwen', 'deepseek'].includes(profile) || (scenario === 'direct' && profile !== 'fixed')) {
+    throw new Error('--profile 仅支持 fixed、qwen、deepseek，direct 只支持 fixed');
+  }
+  const options = { ...runDefaults, scenario, profile };
+  if (profile === 'deepseek') options['max-rate'] = 400;
   for (const [key, input] of Object.entries(numeric)) {
     const value = Number(input);
     const min = key === 'max-queue-growth' ? 0 : 1;

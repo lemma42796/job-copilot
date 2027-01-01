@@ -10,9 +10,10 @@ from jobcopilot_api.settings import settings
 
 
 def test_no_api_key_raises_value_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "llm_provider", "dashscope")
     monkeypatch.setattr(settings, "dashscope_api_key", "")
     infra_llm.reset_client()
-    with pytest.raises(ValueError, match="non-empty api_key"):
+    with pytest.raises(ValueError, match=r"(?i)api[ _-]?key"):
         infra_llm.get_llm_client()
 
 

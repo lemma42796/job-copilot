@@ -554,6 +554,18 @@ async def test_rag_scope_index_and_settlement(funded_user, sessionmaker_, monkey
         assert rest["next_offset"] is None and [m["line"] for m in rest["matches"]] == [4, 6]
         scoped = await search_notes(db, project, funded_user, SearchNotes(groups=[["消息"]], heading="目标"))
         assert [m["line"] for m in scoped["matches"]] == [2, 4]
+        from jobcopilot_api.services.project_tools import model_result
+
+        compact = model_result("search_notes", scoped)
+        assert compact["matches"][1]["excerpt_ref"] == 0
+        assert "excerpt" not in compact["matches"][1] and compact["matches"][1]["line"] == 4
+        for filters, expected in [({"name": "missing.md"}, "file_not_found"),
+                                  ({"heading": "缺失"}, "section_not_found"),
+                                  ({"heading": "目标"}, "no_match"), ({"offset": 1}, "exhausted")]:
+            page = await search_notes(db, project, funded_user, SearchNotes(groups=[["越界"]], **filters))
+            assert page.get("code", page.get("outcome")) == expected
+        full = await search_notes(db, project, funded_user, SearchNotes(groups=[["越界"]]))
+        assert full["scope"] == "project" and full["matches"][0]["line"] == 6
         client.post.assert_not_awaited()
 
         result = await rag_search(db, project, funded_user, req, revision=0)

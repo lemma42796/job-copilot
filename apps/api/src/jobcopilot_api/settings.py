@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Anchor `.env` to monorepo root so launching uvicorn from any subdirectory
@@ -14,6 +14,24 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # apps/api/src/jobcopilot_api/settings.py → parents[4] = monorepo root
 _PROJECT_ROOT = Path(__file__).resolve().parents[4]
 PROJECT_ROOT = _PROJECT_ROOT
+
+
+class QuotaGroup(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    models: list[Annotated[str, Field(min_length=1, pattern=r"^\S+$")]] = Field(min_length=1)
+    rpm: PositiveInt | None = None
+    tpm: PositiveInt | None = None
+    concurrency: PositiveInt | None = None
+
+    @model_validator(mode="after")
+    def require_limit(self) -> "QuotaGroup":
+        if not (self.rpm or self.tpm or self.concurrency):
+            raise ValueError("Each quota group needs at least one limit")
+        return self
+
+
+GroupName = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+$")]
 
 
 class Settings(BaseSettings):
@@ -48,7 +66,7 @@ class Settings(BaseSettings):
     # 压测专用 stub 上游(loadtest/,P8):上游在压测中是常量不是变量 ——
     # 固定延迟、固定并发上限(超限排队不报错)、永远返回合法响应。
     stub_latency_s: float = Field(default=2.0, ge=0)
-    stub_max_concurrency: int = Field(default=256, ge=1)
+    stub_max_concurrency: int = Field(default=450, ge=1)
     stub_project_chat_loadtest: bool = Field(default=False)
 
     # S21 4-B: response cache 默认开 — dogfood/评测命中率 70%+,直接降一个数量级
@@ -62,6 +80,12 @@ class Settings(BaseSettings):
     project_redis_url: str = ""
     llm_redis_url: str = ""
     llm_quota_account: str = Field(default="default", pattern=r"^[A-Za-z0-9_-]+$")
+    llm_quota_groups: dict[GroupName, QuotaGroup] = Field(default_factory=lambda: {
+        "qwen": QuotaGroup(models=["qwen3.8-flash"], tpm=5_000_000),
+        "deepseek": QuotaGroup(models=["deepseek-flash"], concurrency=2250),
+    })
+    llm_quota_lease_seconds: int = Field(default=60, ge=3)
+    # 未配置分组的模型沿用各自独立的旧桶。
     llm_tpm: int = Field(default=5_000_000, ge=1)
     llm_rpm: int = Field(default=600, ge=1)
     llm_warmup_seconds: float = Field(default=30, ge=0)
@@ -111,7 +135,7 @@ class Settings(BaseSettings):
     rabbitmq_queue_type: Literal["classic", "quorum"] = "classic"
     job_queue_name: str = Field(default="jobcopilot.jobs")
     job_poll_interval_s: float = Field(default=1.0, gt=0)
-    job_worker_concurrency: int = Field(default=4, ge=1)
+    job_worker_concurrency: int = Field(default=450, ge=1)
     job_sse_idle_timeout_s: float = Field(default=900.0, gt=0)
 
     # ---------- P6 减少上游调用 ----------
@@ -126,13 +150,24 @@ class Settings(BaseSettings):
     # ---------- P7 过载保护 ----------
 
     # 项目对话排队、运行和暂停中任务合计达到水位 → 提交接口直接 503 + Retry-After。
-    queue_high_watermark: int = Field(default=500, ge=1)
+    queue_high_watermark: int = Field(default=2250, ge=1)
     queue_retry_after_seconds: int = Field(default=30, ge=1)
 
     # 上游连续 429 达阈值 → 熔断,期间不再发送(现有 tenacity 重试在过载
     # 时会放大压力,必须有熔断兜底)。
     upstream_breaker_threshold: int = Field(default=8, ge=1)
     upstream_breaker_cooldown_s: float = Field(default=20.0, gt=0)
+
+    @field_validator("llm_quota_groups")
+    @classmethod
+    def unique_membership(cls, groups: dict[str, QuotaGroup]) -> dict[str, QuotaGroup]:
+        seen = set()
+        for group in groups.values():
+            for model in group.models:
+                if model in seen:
+                    raise ValueError(f"Duplicate quota membership for {model}")
+                seen.add(model)
+        return groups
 
     @property
     def dashscope_origin(self) -> str:

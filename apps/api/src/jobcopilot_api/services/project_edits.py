@@ -15,7 +15,12 @@ _PUNCTUATION = str.maketrans({
     )
     for char in chars
 })
-_CONFLICT = "无法唯一定位原文，请重新读取并提供更多上下文"
+
+
+class EditError(ValueError):
+    def __init__(self, code, message, **details):
+        super().__init__(message)
+        self.feedback = {"code": code, "error": message, **details}
 
 
 def _normalize(line: str) -> str:
@@ -24,14 +29,16 @@ def _normalize(line: str) -> str:
 
 def _unique_offset(source: str, pattern: str) -> int:
     start = source.find(pattern)
-    if start >= 0 and source.find(pattern, start + 1) >= 0:
-        raise ValueError(_CONFLICT)
+    second = source.find(pattern, start + 1) if start >= 0 else -1
+    if second >= 0:
+        raise EditError("multiple_matches", "多处匹配，请在 before 和 after 加入相邻完整行",
+                        lines=[source.count("\n", 0, i) + 1 for i in (start, second)])
     return start
 
 
 def replace_local(source: str, before: str, after: str) -> str:
     if not before.strip():
-        raise ValueError(_CONFLICT)
+        raise EditError("already_exists", "文件已存在，请读取暂存版本并提供非空原文")
     # 在行边界定位，避免将“第 1 题”匹配到“第 1 题已完成”。
     lines = source.split("\n")
     expected = before.removesuffix("\n").split("\n")
@@ -50,7 +57,8 @@ def replace_local(source: str, before: str, after: str) -> str:
         if not before.endswith("\n"):
             end -= 1 + int(lines[last].endswith("\r"))
         return source[:start] + after + source[end:]
-    raise ValueError(_CONFLICT)
+    raise EditError("no_match", "原文未命中，请用 read_section 的 staged 视图核对完整行",
+                    expected=before[:100])
 
 
 def apply_edits(edits: list[Edit], existing, originals, writable):
@@ -59,11 +67,11 @@ def apply_edits(edits: list[Edit], existing, originals, writable):
         name = edit.name
         if name not in existing and name not in updated:
             if edit.before or not re.fullmatch(r"[^/\\\x00\r\n]{1,250}\.md", name):
-                raise ValueError("新专题名称或修改位置无效")
+                raise EditError("invalid_create", "文件不存在，新建请用无路径的 .md 文件名和空 before")
             updated[name] = edit.after
             continue
         if name not in updated and (name not in writable or name not in originals):
-            raise ValueError("该文件只读，请换用其他文件或在对话中回复")
+            raise EditError("read_only", "该文件只读，停止修改，在对话中回复")
         old = updated.get(name, originals.get(name, ""))
         updated[name] = replace_local(old, edit.before, edit.after)
     return updated

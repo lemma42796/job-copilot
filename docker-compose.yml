@@ -12,6 +12,8 @@ x-quota-env: &quota-env
   JOBCOPILOT_PROJECT_REDIS_URL: ${JOBCOPILOT_PROJECT_REDIS_URL:-sentinel://sentinel-1:26379,sentinel-2:26379,sentinel-3:26379/jobcopilot}
   JOBCOPILOT_LLM_REDIS_URL: ${JOBCOPILOT_LLM_REDIS_URL:-sentinel://sentinel-1:26379,sentinel-2:26379,sentinel-3:26379/jobcopilot}
   JOBCOPILOT_LLM_QUOTA_ACCOUNT: ${JOBCOPILOT_LLM_QUOTA_ACCOUNT:-default}
+  JOBCOPILOT_LLM_QUOTA_GROUPS:
+  JOBCOPILOT_LLM_QUOTA_LEASE_SECONDS: ${JOBCOPILOT_LLM_QUOTA_LEASE_SECONDS:-60}
   JOBCOPILOT_LLM_TPM: ${JOBCOPILOT_LLM_TPM:-5000000}
   JOBCOPILOT_LLM_RPM: ${JOBCOPILOT_LLM_RPM:-600}
   JOBCOPILOT_LLM_WARMUP_SECONDS: ${JOBCOPILOT_LLM_WARMUP_SECONDS:-30}
@@ -76,8 +78,8 @@ services:
     restart: unless-stopped
     # P5:连接上限要覆盖所有进程的连接池之和。
     # api  = 2 副本 × 2 进程 × (pool 20 + overflow 20) = 160
-    # worker = 2 副本 × (pool 10 + overflow 10)          = 40
-    # 合计 200,留出余量后取 300。改上面任一参数前先重算这笔账。
+    # worker = 5 副本 × (pool 10 + overflow 10)          = 100
+    # 合计 260,留出余量后取 300。改上面任一参数前先重算这笔账。
     command:
       - postgres
       - -c
@@ -144,7 +146,7 @@ services:
       JOBCOPILOT_LLM_MAX_CONCURRENCY: ${JOBCOPILOT_LLM_MAX_CONCURRENCY:-32}
       # 压测 stub 上游参数(loadtest/);仅 LLM_PROVIDER=stub 时生效。
       JOBCOPILOT_STUB_LATENCY_S: ${JOBCOPILOT_STUB_LATENCY_S:-2}
-      JOBCOPILOT_STUB_MAX_CONCURRENCY: ${JOBCOPILOT_STUB_MAX_CONCURRENCY:-256}
+      JOBCOPILOT_STUB_MAX_CONCURRENCY: ${JOBCOPILOT_STUB_MAX_CONCURRENCY:-${JOBCOPILOT_LLM_MAX_CONCURRENCY:-32}}
       JOBCOPILOT_LLM_CACHE_ENABLED: ${JOBCOPILOT_LLM_CACHE_ENABLED:-true}
       # P0/P1:令牌签名密钥与注册赠额。auth_secret 留空时 /api/auth 一律 401。
       JOBCOPILOT_AUTH_SECRET: ${JOBCOPILOT_AUTH_SECRET:-dev-auth-secret-change-in-prod}
@@ -155,7 +157,7 @@ services:
       # 项目对话和资料索引共用 RabbitMQ 连接配置。
       JOBCOPILOT_RABBITMQ_URL: ${JOBCOPILOT_RABBITMQ_URL-amqp://jobcopilot:jobcopilot@rabbitmq:5672/}
       # P7:过载保护。
-      JOBCOPILOT_QUEUE_HIGH_WATERMARK: ${JOBCOPILOT_QUEUE_HIGH_WATERMARK:-500}
+      JOBCOPILOT_QUEUE_HIGH_WATERMARK: ${JOBCOPILOT_QUEUE_HIGH_WATERMARK:-2250}
       JOBCOPILOT_UPSTREAM_BREAKER_THRESHOLD: ${JOBCOPILOT_UPSTREAM_BREAKER_THRESHOLD:-8}
       # Langfuse 三件套:public_key 留空 → SDK noop(README / AGENTS.md)。
       # api 容器内走 service name 通信,host 默认 http://langfuse:3000(容器内端口仍是 3000)
@@ -182,7 +184,7 @@ services:
       rabbitmq:
         condition: service_healthy
     deploy:
-      replicas: ${JOBCOPILOT_WORKER_REPLICAS:-2}
+      replicas: ${JOBCOPILOT_WORKER_REPLICAS:-5}
     environment:
       <<: *quota-env
       JOBCOPILOT_ENV: ${JOBCOPILOT_ENV:-dev}
@@ -194,13 +196,13 @@ services:
       JOBCOPILOT_LLM_PROVIDER: ${LLM_PROVIDER:-dashscope}
       # 压测 stub 上游参数(loadtest/);仅 LLM_PROVIDER=stub 时生效。
       JOBCOPILOT_STUB_LATENCY_S: ${JOBCOPILOT_STUB_LATENCY_S:-2}
-      JOBCOPILOT_STUB_MAX_CONCURRENCY: ${JOBCOPILOT_STUB_MAX_CONCURRENCY:-256}
+      JOBCOPILOT_STUB_MAX_CONCURRENCY: ${JOBCOPILOT_STUB_MAX_CONCURRENCY:-${JOBCOPILOT_LLM_MAX_CONCURRENCY:-${JOBCOPILOT_JOB_WORKER_CONCURRENCY:-450}}}
       JOBCOPILOT_LLM_CACHE_ENABLED: ${JOBCOPILOT_LLM_CACHE_ENABLED:-true}
       JOBCOPILOT_AUTH_SECRET: ${JOBCOPILOT_AUTH_SECRET:-dev-auth-secret-change-in-prod}
       JOBCOPILOT_RABBITMQ_URL: ${JOBCOPILOT_RABBITMQ_URL-amqp://jobcopilot:jobcopilot@rabbitmq:5672/}
       # Worker 模型并发默认跟随任务并发。
-      JOBCOPILOT_LLM_MAX_CONCURRENCY: ${JOBCOPILOT_LLM_MAX_CONCURRENCY:-${JOBCOPILOT_JOB_WORKER_CONCURRENCY:-4}}
-      JOBCOPILOT_JOB_WORKER_CONCURRENCY: ${JOBCOPILOT_JOB_WORKER_CONCURRENCY:-4}
+      JOBCOPILOT_LLM_MAX_CONCURRENCY: ${JOBCOPILOT_LLM_MAX_CONCURRENCY:-${JOBCOPILOT_JOB_WORKER_CONCURRENCY:-450}}
+      JOBCOPILOT_JOB_WORKER_CONCURRENCY: ${JOBCOPILOT_JOB_WORKER_CONCURRENCY:-450}
       JOBCOPILOT_DB_POOL_SIZE: ${JOBCOPILOT_DB_POOL_SIZE:-10}
       JOBCOPILOT_DB_MAX_OVERFLOW: ${JOBCOPILOT_DB_MAX_OVERFLOW:-10}
       JOBCOPILOT_LANGFUSE_HOST: ${LANGFUSE_HOST:-http://langfuse:3000}
@@ -224,6 +226,8 @@ services:
 
   nginx:
     image: nginx:1.28-alpine
+    ulimits:
+      nofile: {soft: 16384, hard: 16384}
     restart: unless-stopped
     depends_on:
       - api
@@ -231,6 +235,7 @@ services:
       - "80:80"
       - "8000:8000"
     volumes:
+      - ./deploy/k8s/base/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
       - ./docker/nginx/stream.inc:/etc/nginx/stream.inc:ro
 

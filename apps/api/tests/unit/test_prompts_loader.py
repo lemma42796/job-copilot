@@ -64,16 +64,10 @@ def test_parse_template_rejects_empty_user() -> None:
 # ---- compute_hash: stable + content-sensitive ----
 
 
-def test_compute_hash_deterministic() -> None:
-    assert compute_hash("hello") == compute_hash("hello")
-
-
-def test_compute_hash_changes_on_edit() -> None:
-    assert compute_hash("hello") != compute_hash("hello.")
-
-
-def test_compute_hash_returns_64_hex() -> None:
-    h = compute_hash("x")
+def test_template_hash_is_stable_and_content_sensitive() -> None:
+    h = compute_hash("hello")
+    assert h == compute_hash("hello")
+    assert h != compute_hash("hello.")
     assert len(h) == 64
     assert all(c in "0123456789abcdef" for c in h)
 
@@ -102,24 +96,13 @@ def test_render_user_does_not_autoescape() -> None:
 # ---- walk_templates ----
 
 
-def test_walk_templates_finds_versioned_template(tmp_path: Path) -> None:
-    (tmp_path / "jd_parser").mkdir()
-    path = tmp_path / "jd_parser" / "v1.0.0.j2"
-    path.write_text("## SYSTEM\ns\n## USER\nu\n", encoding="utf-8")
-
-    found = list(walk_templates(tmp_path))
-
-    assert ("jd_parser", "v1.0.0", path) in found
-
-
 def test_walk_templates_skips_non_versioned_files(tmp_path: Path) -> None:
     (tmp_path / "agent_a").mkdir()
     (tmp_path / "agent_a" / "v1.0.0.j2").write_text("## SYSTEM\ns\n## USER\nu\n")
     (tmp_path / "agent_a" / "draft.j2").write_text("draft")
     (tmp_path / "agent_a" / "README.md").write_text("docs")
     found = list(walk_templates(tmp_path))
-    assert len(found) == 1
-    assert found[0][1] == "v1.0.0"
+    assert found == [("agent_a", "v1.0.0", tmp_path / "agent_a" / "v1.0.0.j2")]
 
 
 def test_walk_templates_skips_underscore_dirs(tmp_path: Path) -> None:
@@ -147,17 +130,11 @@ def test_walk_templates_sorted_for_stable_logs(tmp_path: Path) -> None:
 # ---- versioned template sanity ----
 
 
-def test_versioned_template_parses() -> None:
-    """A versioned template must round-trip through parse_template."""
+def test_versioned_template_user_renders_with_jd_text() -> None:
     content = "## SYSTEM\nYou are a JD parser.\n\n## USER\nAnalyze {{ jd_text }}\n"
     system, user = parse_template(content)
     assert "JD parser" in system
     assert "{{ jd_text }}" in user
-
-
-def test_versioned_template_user_renders_with_jd_text() -> None:
-    content = "## SYSTEM\nYou are a JD parser.\n\n## USER\nAnalyze {{ jd_text }}\n"
-    _, user = parse_template(content)
     rendered = render_user(user, jd_text="Senior Backend @ ACME")
     assert "Senior Backend @ ACME" in rendered
     assert "{{ jd_text }}" not in rendered

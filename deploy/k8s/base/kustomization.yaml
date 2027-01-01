@@ -6,4 +6,4 @@ resources:
   - nginx.yaml
 configMapGenerator:
   - name: nginx-config
-    files: [default.conf]
+    files: [default.conf, nginx.conf]

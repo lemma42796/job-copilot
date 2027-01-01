@@ -213,7 +213,9 @@ async def search_vectors(db: AsyncSession, scope: SearchScope, req: SemanticSear
         if (not vector.vectors or len(vector.vectors[0]) != EMBED_DIMENSIONS
                 or not all(math.isfinite(x) for x in vector.vectors[0])):
             return {"status": "unavailable", "matches": []}
-    except (LLMError, UpstreamCircuitOpenError, InsufficientBalanceError,
+    except InsufficientBalanceError:
+        return {"status": "insufficient_balance", "matches": []}
+    except (LLMError, UpstreamCircuitOpenError,
             QueryEmbeddingCacheMissError, TimeoutError, TypeError, ValueError):
         return {"status": "unavailable", "matches": []}
     result = await db.execute(text("""

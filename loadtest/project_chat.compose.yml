@@ -1,4 +1,5 @@
 # 与仓库 Compose 合用，仅启动 postgres、rabbitmq、Redis 哨兵环境、nginx、api 和 worker。
+# 副本数、任务并发、进程信号量及配额直接继承主 Compose。
 x-project-chat-env: &project-chat-env
   JOBCOPILOT_ENV: test
   JOBCOPILOT_PROJECT_REDIS_URL: sentinel://sentinel-1:26379,sentinel-2:26379,sentinel-3:26379/jobcopilot
@@ -12,8 +13,6 @@ x-project-chat-env: &project-chat-env
   JOBCOPILOT_LANGFUSE_PUBLIC_KEY: ""
   JOBCOPILOT_LANGFUSE_SECRET_KEY: ""
   JOBCOPILOT_STUB_LATENCY_S: ${PROJECT_CHAT_STUB_LATENCY_S:-2}
-  JOBCOPILOT_STUB_MAX_CONCURRENCY: ${PROJECT_CHAT_STUB_CONCURRENCY:-100}
-  JOBCOPILOT_LLM_MAX_CONCURRENCY: ${PROJECT_CHAT_MODEL_CONCURRENCY:-100}
   JOBCOPILOT_AUTH_SECRET: ${PROJECT_CHAT_LOCAL_AUTH_SECRET:-}
   JOBCOPILOT_RABBITMQ_URL: amqp://jobcopilot:jobcopilot@rabbitmq:5672/
 
@@ -31,18 +30,10 @@ services:
     ports: !override
       - "127.0.0.1:18000:8000"
   api:
-    deploy:
-      replicas: ${PROJECT_CHAT_APIS:-2}
     environment:
       <<: *project-chat-env
       JOBCOPILOT_BILLING_SIGNUP_GRANT_CNY: "10000"
       JOBCOPILOT_CORS_ALLOW_ORIGINS: '["http://localhost:13000","http://127.0.0.1:13000"]'
   worker:
-    deploy:
-      replicas: ${PROJECT_CHAT_WORKERS:-4}
     environment:
       <<: *project-chat-env
-      # 保留旧的 PROJECT_CHAT_PREFETCH 作为兼容入口。
-      JOBCOPILOT_JOB_WORKER_CONCURRENCY: ${PROJECT_CHAT_WORKER_CONCURRENCY:-${PROJECT_CHAT_PREFETCH:-200}}
-      JOBCOPILOT_LLM_MAX_CONCURRENCY: ${PROJECT_CHAT_MODEL_CONCURRENCY:-${PROJECT_CHAT_WORKER_CONCURRENCY:-${PROJECT_CHAT_PREFETCH:-200}}}
-      JOBCOPILOT_STUB_MAX_CONCURRENCY: ${PROJECT_CHAT_STUB_CONCURRENCY:-${PROJECT_CHAT_WORKER_CONCURRENCY:-${PROJECT_CHAT_PREFETCH:-200}}}

@@ -1,0 +1,118 @@
+{
+  "message": "请从测试笔记解释队列流程。先列出文件，再读队列小节，最后搜索该节里的英文标识核对补充说明。回答控制在150字以内。",
+  "document": {"name": "测试笔记.md", "content": "# 队列\n\nqueue-fixture-token：消息由 Worker 消费，执行进度通过 SSE 返回。\n\n# 补充说明\n\nqueue-fixture-token：消息持久化后由发布器投递，消费方按任务编号去重。"},
+  "qwen": {
+    "model": "qwen3.8-flash",
+    "effort": "xhigh",
+    "samples": [
+      {
+        "calls": [
+          {"latency_ms": 3321, "tokens_in": 3325, "cached_tokens": 0, "tokens_out": 255, "tools": [{"name": "list_files", "arguments": {}}, {"name": "read_section", "arguments": {"name": "测试笔记.md", "heading": "队列"}}]},
+          {"latency_ms": 1377, "tokens_in": 3463, "cached_tokens": 3200, "tokens_out": 113, "tools": [{"name": "search_notes", "arguments": {"groups": [["queue-fixture-token"]], "heading": "队列"}}]},
+          {"latency_ms": 2978, "tokens_in": 3596, "cached_tokens": 3456, "tokens_out": 214, "tools": []}
+        ],
+        "reply": "文件：AGENTS.md、测试笔记.md（共 2 个）。\n\n《测试笔记.md / 队列》：queue-fixture-token——消息由 Worker 消费，执行进度通过 SSE 返回。\n\n按该节英文标识 queue-fixture-token 检索，仅命中本节这一处，未见其他补充说明。\n\n流程即：消息入队 → Worker 消费 → 经 SSE 回推进度。",
+        "frames": [[958, 2], [778, 40], [617, 80], [467, 123], [262, 149], [109, 179], [0, 181]]
+      },
+      {
+        "calls": [
+          {"latency_ms": 2312, "tokens_in": 3325, "cached_tokens": 2048, "tokens_out": 175, "tools": [{"name": "list_files", "arguments": {}}, {"name": "read_section", "arguments": {"name": "测试笔记.md", "heading": "队列"}}]},
+          {"latency_ms": 1477, "tokens_in": 3463, "cached_tokens": 3072, "tokens_out": 59, "tools": [{"name": "search_notes", "arguments": {"groups": [["queue-fixture-token"]]}}]},
+          {"latency_ms": 2782, "tokens_in": 3637, "cached_tokens": 3328, "tokens_out": 227, "tools": []}
+        ],
+        "reply": "队列流程（测试笔记.md）：\n\n- **队列**小节：`queue-fixture-token` 标识消息链路——消息由 Worker 消费，执行进度通过 SSE 返回前端。\n- **补充说明**小节（同标识）：消息先持久化，再由发布器投递；消费方按任务编号去重，避免重复执行。\n\n合起来即：持久化 → 发布器投递 → Worker 消费（按任务编号去重）→ SSE 回推进度。",
+        "frames": [[882, 2], [688, 47], [536, 84], [382, 113], [164, 166], [0, 189]]
+      },
+      {
+        "calls": [
+          {"latency_ms": 1295, "tokens_in": 3325, "cached_tokens": 2048, "tokens_out": 69, "tools": [{"name": "list_files", "arguments": {"limit": 50}}]},
+          {"latency_ms": 2230, "tokens_in": 3385, "cached_tokens": 3072, "tokens_out": 156, "tools": [{"name": "read_section", "arguments": {"name": "测试笔记.md", "heading": "队列"}}]},
+          {"latency_ms": 1480, "tokens_in": 3488, "cached_tokens": 3328, "tokens_out": 109, "tools": [{"name": "search_notes", "arguments": {"groups": [["queue-fixture-token"]]}}]},
+          {"latency_ms": 1891, "tokens_in": 3662, "cached_tokens": 3328, "tokens_out": 128, "tools": []}
+        ],
+        "reply": "队列流程（测试笔记.md）：\n\n- **队列**小节：queue-fixture-token 的消息由 Worker 消费，执行进度通过 SSE 返回。\n- **补充说明**小节：消息先持久化，再由发布器投递，消费方按任务编号去重。\n\n合起来即：持久化 → 发布器投递 → Worker 消费并按任务编号去重 → 进度经 SSE 回传。",
+        "frames": [[820, 2], [641, 46], [480, 92], [279, 122], [82, 164], [0, 168]]
+      },
+      {
+        "calls": [
+          {"latency_ms": 2795, "tokens_in": 3325, "cached_tokens": 2048, "tokens_out": 228, "tools": [{"name": "list_files", "arguments": {"name_contains": "笔记"}}, {"name": "read_section", "arguments": {"name": "测试笔记.md", "heading": "队列"}}]},
+          {"latency_ms": 2706, "tokens_in": 3476, "cached_tokens": 3200, "tokens_out": 68, "tools": [{"name": "search_notes", "arguments": {"groups": [["queue-fixture-token"]]}}]},
+          {"latency_ms": 1495, "tokens_in": 3650, "cached_tokens": 3456, "tokens_out": 70, "tools": [{"name": "read_section", "arguments": {"name": "测试笔记.md"}}]},
+          {"latency_ms": 1931, "tokens_in": 3770, "cached_tokens": 3584, "tokens_out": 135, "tools": []}
+        ],
+        "reply": "文件：仅 `测试笔记.md`（另有 AGENTS.md）。\n\n队列流程（`测试笔记.md` / 队列）：消息由 Worker 消费，执行进度通过 SSE 返回。\n\n全库检索英文标识 `queue-fixture-token` 命中两处，补充说明见同文件「补充说明」节：消息先持久化，再由发布器投递，消费方按任务编号去重。\n\n合并理解：入队持久化 → 发布器投递 → Worker 消费并按任务编号去重 → 进度经 SSE 回传。",
+        "frames": [[1180, 3], [1014, 33], [845, 65], [648, 111], [443, 141], [269, 171], [112, 203], [0, 214]]
+      },
+      {
+        "calls": [
+          {"latency_ms": 2005, "tokens_in": 3325, "cached_tokens": 2048, "tokens_out": 145, "tools": [{"name": "list_files", "arguments": {}}, {"name": "read_section", "arguments": {"name": "测试笔记.md", "heading": "队列"}}]},
+          {"latency_ms": 1585, "tokens_in": 3463, "cached_tokens": 3072, "tokens_out": 56, "tools": [{"name": "search_notes", "arguments": {"groups": [["queue-fixture-token"]]}}]},
+          {"latency_ms": 1024, "tokens_in": 3637, "cached_tokens": 3328, "tokens_out": 56, "tools": [{"name": "read_section", "arguments": {"name": "测试笔记.md", "heading": "补充说明"}}]},
+          {"latency_ms": 1646, "tokens_in": 3745, "cached_tokens": 3328, "tokens_out": 115, "tools": []}
+        ],
+        "reply": "文件：AGENTS.md、测试笔记.md（共2个）。\n\n队列流程（测试笔记.md / 队列 + 补充说明）：\n1. 消息先持久化；\n2. 由发布器投递；\n3. Worker 消费；\n4. 消费方按任务编号去重；\n5. 执行进度通过 SSE 返回。\n\n标识 queue-fixture-token 在两节各出现一次，补充说明是对队列小节的细化。",
+        "frames": [[828, 2], [669, 37], [502, 65], [318, 100], [155, 159], [0, 171]]
+      }
+    ]
+  },
+  "deepseek": {
+    "model": "deepseek-flash",
+    "effort": "max",
+    "samples": [
+      {
+        "calls": [
+          {"latency_ms": 713, "tokens_in": 3257, "cached_tokens": 128, "tokens_out": 70, "tools": [{"name": "list_files", "arguments": {}}]},
+          {"latency_ms": 864, "tokens_in": 3357, "cached_tokens": 3200, "tokens_out": 80, "tools": [{"name": "search_notes", "arguments": {"groups": [["队列"]], "name": "测试笔记.md"}}]},
+          {"latency_ms": 957, "tokens_in": 3550, "cached_tokens": 3328, "tokens_out": 129, "tools": [{"name": "read_section", "arguments": {"name": "测试笔记.md", "heading": "队列"}}, {"name": "search_notes", "arguments": {"groups": [["queue-fixture-token"]], "name": "测试笔记.md"}}]},
+          {"latency_ms": 969, "tokens_in": 3884, "cached_tokens": 3584, "tokens_out": 142, "tools": []}
+        ],
+        "reply": "文件：AGENTS.md、测试笔记.md。队列流程见「队列」小节：消息持久化后由发布器投递，由 Worker 消费，执行进度通过 SSE 返回；检索英文标识 queue-fixture-token 后，核对「补充说明」小节，确认消费方还会按任务编号去重。",
+        "frames": [[201, 2], [42, 119], [0, 127]]
+      },
+      {
+        "calls": [
+          {"latency_ms": 1367, "tokens_in": 3257, "cached_tokens": 2816, "tokens_out": 183, "tools": [{"name": "list_files", "arguments": {}}, {"name": "read_section", "arguments": {"name": "测试笔记.md", "heading": "队列"}}]},
+          {"latency_ms": 861, "tokens_in": 3526, "cached_tokens": 3328, "tokens_out": 127, "tools": [{"name": "search_notes", "arguments": {"groups": [["queue-fixture-token", "Worker", "SSE"]], "name": "测试笔记.md", "heading": "队列"}}]},
+          {"latency_ms": 1234, "tokens_in": 3814, "cached_tokens": 3584, "tokens_out": 186, "tools": [{"name": "search_notes", "arguments": {"groups": [["queue-fixture-token"], ["Worker", "SSE"]]}}]},
+          {"latency_ms": 1315, "tokens_in": 4202, "cached_tokens": 3968, "tokens_out": 147, "tools": [{"name": "read_section", "arguments": {"name": "测试笔记.md", "heading": "补充说明"}}]},
+          {"latency_ms": 2000, "tokens_in": 4412, "cached_tokens": 4224, "tokens_out": 413, "tools": []}
+        ],
+        "reply": "文件共 2 个：AGENTS.md、测试笔记.md。\n\n测试笔记.md 的“队列”小节写着：queue-fixture-token 的消息由 Worker 消费，执行进度通过 SSE 返回。\n\n我搜索 queue-fixture-token 后，找到编号相同的“补充说明”：消息持久化后由发布器投递，消费方按任务编号去重。Worker 和 SSE 都没有其他说明，建议以“补充说明”为准。",
+        "frames": [[233, 2], [81, 139], [0, 194]]
+      },
+      {
+        "calls": [
+          {"latency_ms": 795, "tokens_in": 3257, "cached_tokens": 2816, "tokens_out": 95, "tools": [{"name": "list_files", "arguments": {"limit": 20}}]},
+          {"latency_ms": 1347, "tokens_in": 3382, "cached_tokens": 3200, "tokens_out": 192, "tools": [{"name": "read_section", "arguments": {"limit": 1000, "name": "测试笔记.md"}}]},
+          {"latency_ms": 1180, "tokens_in": 3664, "cached_tokens": 3456, "tokens_out": 191, "tools": [{"name": "search_notes", "arguments": {"limit": 10, "groups": [["queue-fixture-token"]], "name": "测试笔记.md", "heading": "队列"}}]},
+          {"latency_ms": 2175, "tokens_in": 3950, "cached_tokens": 3712, "tokens_out": 420, "tools": []}
+        ],
+        "reply": "文件：AGENTS.md、测试笔记.md。队列流程：queue-fixture-token 消息由 Worker 消费，执行进度经 SSE 返回。在“队列”节检索该标识仅命中此段；同文“补充说明”另称：消息持久化后由发布器投递，消费方按任务编号去重。",
+        "frames": [[174, 2], [20, 123], [0, 125]]
+      },
+      {
+        "calls": [
+          {"latency_ms": 1324, "tokens_in": 3257, "cached_tokens": 2816, "tokens_out": 172, "tools": [{"name": "list_files", "arguments": {"limit": 20}}]},
+          {"latency_ms": 1101, "tokens_in": 3459, "cached_tokens": 3200, "tokens_out": 157, "tools": [{"name": "read_section", "arguments": {"name": "测试笔记.md", "heading": "队列"}}]},
+          {"latency_ms": 830, "tokens_in": 3676, "cached_tokens": 3456, "tokens_out": 141, "tools": [{"name": "search_notes", "arguments": {"limit": 12, "groups": [["queue-fixture-token", "Worker", "SSE"]], "name": "测试笔记.md", "heading": "队列"}}]},
+          {"latency_ms": 1668, "tokens_in": 3978, "cached_tokens": 3712, "tokens_out": 302, "tools": [{"name": "search_notes", "arguments": {"limit": 20, "groups": [["queue-fixture-token", "Worker", "SSE"]], "name": "测试笔记.md"}}]},
+          {"latency_ms": 898, "tokens_in": 4486, "cached_tokens": 4224, "tokens_out": 80, "tools": [{"name": "read_section", "arguments": {"name": "测试笔记.md", "heading": "补充说明"}}]},
+          {"latency_ms": 2955, "tokens_in": 4629, "cached_tokens": 4480, "tokens_out": 872, "tools": []}
+        ],
+        "reply": "文件：AGENTS.md、测试笔记.md。\n\n队列节：queue-fixture-token 消息由 Worker 消费，执行进度通过 SSE 返回。\n同一文件的「补充说明」：消息先持久化，再由发布器投递，消费方按任务编号去重。\n完整流程：持久化→发布器投递→消费方按任务编号去重→Worker 消费→SSE 返回进度。",
+        "frames": [[222, 2], [64, 119], [0, 160]]
+      },
+      {
+        "calls": [
+          {"latency_ms": 1004, "tokens_in": 3257, "cached_tokens": 2816, "tokens_out": 187, "tools": [{"name": "list_files", "arguments": {"limit": 20}}]},
+          {"latency_ms": 818, "tokens_in": 3474, "cached_tokens": 3328, "tokens_out": 115, "tools": [{"name": "search_notes", "arguments": {"groups": [["队列"]], "name": "测试笔记.md"}}]},
+          {"latency_ms": 1833, "tokens_in": 3702, "cached_tokens": 3456, "tokens_out": 287, "tools": [{"name": "read_section", "arguments": {"name": "测试笔记.md", "heading": "队列"}}]},
+          {"latency_ms": 669, "tokens_in": 4049, "cached_tokens": 3840, "tokens_out": 86, "tools": [{"name": "search_notes", "arguments": {"groups": [["queue-fixture-token"]], "name": "测试笔记.md"}}]},
+          {"latency_ms": 1347, "tokens_in": 4284, "cached_tokens": 4096, "tokens_out": 284, "tools": []}
+        ],
+        "reply": "文件共 2 个：AGENTS.md、测试笔记.md。\n\n《队列》：`queue-fixture-token` 指消息由 Worker 消费，进度通过 SSE 返回。\n再检索该英文标识，找到《补充说明》一节：消息持久化后由发布器投递，消费方按任务编号去重。两处不冲突。",
+        "frames": [[191, 2], [39, 130], [0, 133]]
+      }
+    ]
+  }
+}

@@ -76,7 +76,8 @@ def _api_status_error(status: int, body: dict[str, object]) -> APIStatusError:
 
 async def test_dummy_returns_unit_vectors_with_correct_dimension() -> None:
     embedder = DummyEmbedder()
-    result = await embedder.embed(["abc", "def"])
+    result = await embedder.embed(["abc", "defgh"])
+    assert result.tokens_in == 8
     assert result.model == "dummy-embed-v0"
     assert len(result.vectors) == 2
     for v in result.vectors:
@@ -109,26 +110,11 @@ async def test_dummy_batch_overflow_raises() -> None:
         await DummyEmbedder().embed(["x"] * (EMBED_BATCH_LIMIT + 1))
 
 
-async def test_dummy_custom_dimensions() -> None:
-    result = await DummyEmbedder(dimensions=64).embed(["abc"])
-    assert len(result.vectors[0]) == 64
-
-
-async def test_dummy_token_count_is_sum_of_lengths() -> None:
-    result = await DummyEmbedder().embed(["abc", "defgh"])
-    assert result.tokens_in == 8
-
-
-def test_dummy_exposes_model_and_dimensions() -> None:
-    e = DummyEmbedder(model="custom-dummy", dimensions=128)
-    assert e.model == "custom-dummy"
-    assert e.dimensions == 128
-
-
-def test_dashscope_exposes_model_and_dimensions() -> None:
-    e = DashscopeEmbedder(api_key="x", client=MagicMock(), dimensions=512)
-    assert e.model == "qwen3.7-text-embedding"
-    assert e.dimensions == 512
+async def test_dummy_custom_model_and_dimensions() -> None:
+    embedder = DummyEmbedder(model="custom-dummy", dimensions=128)
+    result = await embedder.embed(["abc"])
+    assert result.model == embedder.model == "custom-dummy"
+    assert len(result.vectors[0]) == embedder.dimensions == 128
 
 
 # ============ DashscopeEmbedder happy path ============
@@ -189,7 +175,8 @@ async def test_dashscope_custom_dimensions_param_propagates() -> None:
 
     await embedder.embed(["x"])
 
-    assert client.embeddings.create.await_args.kwargs["dimensions"] == 256
+    assert embedder.model == "qwen3.7-text-embedding"
+    assert client.embeddings.create.await_args.kwargs["dimensions"] == embedder.dimensions == 256
 
 
 # ============ DashscopeEmbedder 错误映射 ============

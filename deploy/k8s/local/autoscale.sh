@@ -13,7 +13,8 @@ owner=$(cluster get namespace "$ns" -o jsonpath='{.metadata.labels.jobcopilot-la
 case "$mode" in
   disable)
     lab delete hpa api worker --ignore-not-found
-    lab scale deployment/api deployment/worker --replicas=2
+    lab scale deployment/api --replicas=2
+    lab scale deployment/worker --replicas=5
     exit 0
     ;;
   enable) ;;

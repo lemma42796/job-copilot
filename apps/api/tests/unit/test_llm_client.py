@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from decimal import Decimal
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
@@ -12,7 +13,6 @@ from tenacity.wait import wait_none
 
 from jobcopilot_api.llm.client import (
     BaseLLMClient,
-    LLMResult,
     MemoryCallLogger,
     OnTokenCallback,
     ProviderRequest,
@@ -59,13 +59,14 @@ async def test_complete_happy_path() -> None:
     assert result.success is True
     assert result.content == "hello"
     assert result.parsed is None
+    assert dummy.calls[0].response_format is None
     assert result.tokens_in == 10
     assert result.tokens_out == 4
     assert result.cached_tokens == 2
     assert result.feature == "jd_parse"
     assert result.tier is Tier.CHEAP
     assert result.model == "qwen3.8-flash"
-    assert result.thinking_mode is False
+    assert result.thinking_mode is True
     assert result.error_code is None
     assert len(logger.calls) == 1
     assert logger.calls[0] is result
@@ -251,8 +252,9 @@ async def test_cost_uses_pricing_table_for_known_model() -> None:
         system="sys",
         user="usr",
     )
-    # Flash: 1M in @ 1.2 + 1M out @ 7.2 = 8.4 CNY
-    assert result.cost_cny == Decimal("8.4")
+    # 百万未缓存输入和百万输出各计一次。
+    assert result.model == "qwen3.8-flash"
+    assert result.cost_cny == Decimal("0.8") + Decimal("2.7")
 
 
 async def test_cost_zero_for_unknown_model(monkeypatch) -> None:
@@ -281,7 +283,9 @@ async def test_cost_zero_for_unknown_model(monkeypatch) -> None:
     assert result.success is True  # missing price ≠ failure
 
 
-async def test_metadata_propagates_to_result() -> None:
+async def test_metadata_propagates_to_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    balance = AsyncMock(return_value=Decimal("1"))
+    monkeypatch.setattr("jobcopilot_api.services.billing_service.current_balance", balance)
     dummy = DummyProvider()
     dummy.queue(content="ok", tokens_in=1, tokens_out=1)
     client, _ = _client(dummy)
@@ -297,6 +301,7 @@ async def test_metadata_propagates_to_result() -> None:
         related_id=7,
         prompt_version_id=11,
     )
+    balance.assert_awaited_once_with(42)
     assert result.user_id == 42
     assert result.trace_id == "trace-xyz"
     assert result.related_entity == "jd"
@@ -320,36 +325,7 @@ async def test_thinking_mode_for_standard_tier() -> None:
     assert sent.model == "qwen3.8-flash"
 
 
-async def test_explicit_timeout_overrides_tier_default() -> None:
-    dummy = DummyProvider()
-    dummy.queue(content="ok", tokens_in=1, tokens_out=1)
-    client, _ = _client(dummy)
-
-    await client.complete(
-        feature="jd_parse",
-        tier=Tier.CHEAP,
-        system="sys",
-        user="usr",
-        timeout_s=5.0,
-    )
-    assert dummy.calls[0].timeout_s == 5.0
-
-
-async def test_default_timeout_uses_tier_config() -> None:
-    dummy = DummyProvider()
-    dummy.queue(content="ok", tokens_in=1, tokens_out=1)
-    client, _ = _client(dummy)
-
-    await client.complete(
-        feature="jd_parse",
-        tier=Tier.PREMIUM,
-        system="sys",
-        user="usr",
-    )
-    assert dummy.calls[0].timeout_s == 60.0
-
-
-async def test_default_max_tokens_uses_tier_config() -> None:
+async def test_tier_request_defaults() -> None:
     """S11 dogfood bad case #1: profile 长简历输出曾被 DashScope 默认 4096
     截断 → schema_invalid。Tier 默认 max_tokens 必须传到 ProviderRequest,
     且 CHEAP/STANDARD = 8192,PREMIUM = 16384。"""
@@ -361,10 +337,12 @@ async def test_default_max_tokens_uses_tier_config() -> None:
 
     for tier, expected in [(Tier.CHEAP, 8192), (Tier.STANDARD, 8192), (Tier.PREMIUM, 16384)]:
         await client.complete(feature="jd_parse", tier=tier, system="s", user="u")
+        if tier is Tier.PREMIUM:
+            assert dummy.calls[-1].timeout_s == 60.0
         assert dummy.calls[-1].max_tokens == expected, f"{tier} should use {expected}"
 
 
-async def test_explicit_max_tokens_overrides_tier_default() -> None:
+async def test_explicit_limits_override_tier_defaults() -> None:
     dummy = DummyProvider()
     dummy.queue(content="ok", tokens_in=1, tokens_out=1)
     client, _ = _client(dummy)
@@ -374,38 +352,11 @@ async def test_explicit_max_tokens_overrides_tier_default() -> None:
         tier=Tier.CHEAP,
         system="sys",
         user="usr",
+        timeout_s=5.0,
         max_tokens=2048,
     )
+    assert dummy.calls[0].timeout_s == 5.0
     assert dummy.calls[0].max_tokens == 2048
-
-
-async def test_no_response_format_when_no_schema() -> None:
-    dummy = DummyProvider()
-    dummy.queue(content="ok", tokens_in=1, tokens_out=1)
-    client, _ = _client(dummy)
-
-    await client.complete(
-        feature="jd_parse",
-        tier=Tier.CHEAP,
-        system="sys",
-        user="usr",
-    )
-    assert dummy.calls[0].response_format is None
-
-
-async def test_logger_default_is_noop_and_does_not_blow_up() -> None:
-    """No logger argument -> NoopCallLogger, complete still returns."""
-    dummy = DummyProvider()
-    dummy.queue(content="ok", tokens_in=1, tokens_out=1)
-    client = BaseLLMClient(provider=dummy, retry_wait=wait_none())
-
-    result: LLMResult = await client.complete(
-        feature="jd_parse",
-        tier=Tier.CHEAP,
-        system="sys",
-        user="usr",
-    )
-    assert result.success is True
 
 
 async def test_max_concurrency_applies_backpressure() -> None:

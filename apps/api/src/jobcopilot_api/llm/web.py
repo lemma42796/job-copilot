@@ -34,13 +34,15 @@ def field(obj, key, default=None):
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
 
 
-def public_sources(items):
+def public_sources(items, pages):
     sources = {}
-    for item in items:
+    read = {field(page, "url") for page in pages if isinstance(field(page, "url"), str)}
+    for item in [*pages, *items]:
         url = field(item, "url")
         if not public_url(url) or PRIVATE.search(url):
             continue
-        sources.setdefault(url, {"url": url, "title": str(field(item, "title") or "")[:180]})
+        sources.setdefault(url, {"url": url, "title": str(field(item, "title") or "")[:180],
+                                 "kind": "read" if url in read else "search"})
         if len(sources) >= 10:
             break
     return list(sources.values())
@@ -48,6 +50,7 @@ def public_sources(items):
 
 def deepseek_result(message, completed):
     items = [field(a, "url_citation") for a in field(message, "annotations", []) or []]
+    pages = []
     counts = {"search": 0, "read": 0}
     for step in field(message, "server_tool_calls", []) or []:
         for call in field(step, "calls", []) or []:
@@ -57,12 +60,13 @@ def deepseek_result(message, completed):
             counts["read" if page else "search"] += 1
             items.extend(field(call, "sources", []) or [])
             if page:
-                items.append(page)
-    return {"sources": public_sources(items), "incomplete": not completed}, counts
+                pages.append(page)
+    return {"sources": public_sources(items, pages), "incomplete": not completed}, counts
 
 
 def qwen_result(response):
     items = []
+    pages = []
     searches = 0
     reads = 0
     for obj in response.output:
@@ -75,15 +79,15 @@ def qwen_result(response):
                 items.extend(field(field(obj, "action"), "sources", []) or [])
         elif field(obj, "type") == "web_extractor_call" and field(obj, "status") == "completed":
             reads += 1
-            items.append(obj)
-            items.extend({"url": u} if isinstance(u, str) else u for u in field(obj, "urls", []) or [])
+            pages.append(obj)
+            pages.extend({"url": u} if isinstance(u, str) else u for u in field(obj, "urls", []) or [])
     usage = field(response, "tool_usage")
     count = field(field(usage, "web_search"), "num_requests")
     if count is None and not searches and (reads or not items):
         count = 0
     if type(count) is not int or count < 0 or (searches and not count):
         count = None
-    return {"sources": public_sources(items), "incomplete": response.status != "completed"}, {
+    return {"sources": public_sources(items, pages), "incomplete": response.status != "completed"}, {
         "search": count, "read": reads,
     }
 

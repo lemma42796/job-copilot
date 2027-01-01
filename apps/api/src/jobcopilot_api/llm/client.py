@@ -832,7 +832,7 @@ class BaseLLMClient:
     ) -> ProviderResponse:
         async for attempt in AsyncRetrying(
             retry=retry_if_exception_type((LLMTimeoutError, LLMUpstreamError)),
-            stop=stop_after_attempt(self._retry_attempts),
+            stop=stop_after_attempt(1 if request.feature == web.FEATURE else self._retry_attempts),
             wait=self._retry_wait,
             reraise=True,
         ):

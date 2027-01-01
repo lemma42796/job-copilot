@@ -3,7 +3,7 @@ import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, StringConstraints
@@ -14,7 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from jobcopilot_api.infra.project_text_pool import PROJECT_TEXT_POOL_MIN_CHARS, ProjectTextPool
 
 FileName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
-Heading = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+Heading = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1),
+    Field(description="精确匹配 Markdown 标题或完整路径，如 数据库 / 事务。省略时不限定小节"),
+]
 Keyword = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 KeywordGroup = Annotated[list[Keyword], Field(min_length=1, max_length=8)]
 
@@ -29,13 +32,17 @@ class ToolArgs(BaseModel, extra="forbid", strict=True):
 
 
 class ReadSection(ToolArgs):
+    view: Literal["committed", "staged"] = "committed"
+    limit: int = Field(default=3000, ge=1, le=8000)
     name: FileName
     heading: Heading | None = None
     offset: int = Field(default=0, ge=0, description="所选范围内从零开始的字符偏移")
 
 
 class ListFiles(ToolArgs):
-    name_contains: FileName | None = None
+    name_contains: FileName | None = Field(
+        default=None, description="文件名片段，忽略大小写。不筛选时省略，勿传空字符串"
+    )
     after: FileName | None = None
     limit: int = Field(default=20, ge=1, le=50)
 
@@ -43,7 +50,11 @@ class ListFiles(ToolArgs):
 class SearchNotes(ToolArgs):
     offset: int = Field(default=0, ge=0, description="结果分页偏移，续页传 next_offset")
     limit: int = Field(default=12, ge=1, le=50, description="每页命中数")
-    groups: list[KeywordGroup] = Field(min_length=1, max_length=8, description="关键词组，组内或、组间且")
+    groups: list[KeywordGroup] = Field(
+        min_length=1, max_length=8,
+        description='二维字符串数组，组内或、组间且。单个关键词也要嵌套，如 [["队列"]]。'
+                    '[["Redis","缓存"],["持久化"]] 要求同一范围内出现 Redis 或缓存，同时出现持久化',
+    )
     name: FileName | None = None
     heading: Heading | None = None
 
@@ -61,7 +72,7 @@ class Section:
     end: int
 
 
-def find_sections(content: str, heading: str) -> list[Section]:
+def find_sections(content: str, heading: str | None) -> list[Section]:
     """按标题或完整路径定位，父章节包括其子章节。"""
     sections: list[Section] = []
     stack: list[tuple[int, Section]] = []
@@ -90,7 +101,7 @@ def find_sections(content: str, heading: str) -> list[Section]:
         path = (*stack[-1][1].path, title) if stack else (title,)
         section = Section(path, start, len(content))
         stack.append((level, section))
-        if title == heading or " / ".join(path) == heading:
+        if heading is None or title == heading or " / ".join(path) == heading:
             sections.append(section)
     return sections
 
@@ -115,19 +126,28 @@ def excerpt(content: str, req: ReadSection) -> dict:
     if req.heading:
         matches = find_sections(content, req.heading)
         if len(matches) != 1:
-            return {"error": "找不到小节" if not matches else "小节重名，请使用完整标题路径或原文偏移",
-                    "headings": [" / ".join(s.path) for s in matches]}
+            choices = matches or find_sections(content, None)
+            return {"error": "找不到小节，请改用候选路径或省略 heading" if not matches else
+                    "小节重名，请用完整路径，或省略 heading 并传 file_offset 作为 offset",
+                    "code": "ambiguous_section" if matches else "section_not_found",
+                    "candidates": [{"heading": " / ".join(s.path)[:200], "file_offset": s.start}
+                                   for s in choices[:5]]}
         start, end = matches[0].start, matches[0].end
-    offset = min(start + req.offset, end)
-    return {"text": content[offset:min(offset + 8000, end)], "length": end - start,
+    if req.offset > end - start:
+        return {"code": "offset_out_of_range", "error": "偏移超过范围，请从 0 开始", "length": end - start}
+    offset = start + req.offset
+    stop = min(offset + req.limit, end)
+    return {"text": content[offset:stop], "length": end - start,
+            **({"next_offset": stop - start} if stop < end else {}),
             "line": content.count("\n", 0, offset) + 1, "file_offset": offset}
 
 
-async def check_owner(db: AsyncSession, project: int, owner: int) -> None:
-    found = await db.scalar(text("SELECT id FROM projects WHERE id=:project AND user_id=:owner"),
+async def check_owner(db: AsyncSession, project: int, owner: int) -> int:
+    found = await db.scalar(text("SELECT revision FROM projects WHERE id=:project AND user_id=:owner"),
                             {"project": project, "owner": owner})
     if found is None:
         raise HTTPException(404, "找不到项目")
+    return found
 
 
 async def list_files(db: AsyncSession, project: int, owner: int, req: ListFiles) -> dict:
@@ -146,7 +166,8 @@ async def list_files(db: AsyncSession, project: int, owner: int, req: ListFiles)
     if page is None:
         raise HTTPException(404, "找不到项目")
     names = page["names"][:req.limit]
-    return {"names": names, "next_after": names[-1] if len(page["names"]) > req.limit else None}
+    return {**req.model_dump(exclude_none=True, exclude={"limit"}), "names": names,
+            "next_after": names[-1] if len(page["names"]) > req.limit else None}
 
 
 async def search_notes(
@@ -155,6 +176,10 @@ async def search_notes(
     args = {"project": project, "owner": owner, "name": req.name, "groups": json.dumps(req.groups)}
     # SQL 在原文上做整词串匹配。Python 只为 Markdown 标题提供字符范围。
     documents = OWNED_DOCUMENTS + " AND (CAST(:name AS text) IS NULL OR d.name=:name)"
+    scope = req.model_dump(include={"name", "heading"}, exclude_none=True)
+    empty = {"matches": [], "next_offset": None, "scope": scope or "project"}
+    if req.name and not await db.scalar(text("SELECT d.id " + documents), args):
+        return {**empty, "code": "file_not_found", "error": "文件不存在，请核对 files 或去掉 name"}
     scopes = []
     if req.heading:
         result = await db.execute(text("SELECT d.id, d.version, d.content " + documents), args)
@@ -165,7 +190,7 @@ async def search_notes(
                            "hi": s.end + 1, "heading": " / ".join(s.path)}
                           for s in sections)
         if not scopes:
-            return {"matches": [], "next_offset": None}
+            return {**empty, "code": "section_not_found", "error": "小节不存在，请核对标题或去掉 heading"}
     result = await db.execute(text("""
         WITH docs AS (
             SELECT d.id, d.name, d.version, d.content
@@ -212,12 +237,15 @@ async def search_notes(
         SELECT p.id AS document_id,p.name,p.version,p.heading,p.group_no AS "group",
                p.word AS keyword,p.absolute_pos-1 AS "offset",
                p.absolute_pos-length(replace(left(d.content,p.absolute_pos-1),chr(10),'')) AS line,
-               substr(d.content,greatest(p.lo,p.absolute_pos-60),
-                      least(220,p.hi-greatest(p.lo,p.absolute_pos-60))) AS excerpt
+               greatest(p.lo,p.absolute_pos-least(60,220-length(p.word)))-1 AS excerpt_start,
+               substr(d.content,greatest(p.lo,p.absolute_pos-least(60,220-length(p.word))),
+                      least(220,p.hi-greatest(p.lo,p.absolute_pos-least(60,220-length(p.word))))) AS excerpt
         FROM page p JOIN docs d ON d.id=p.id
         ORDER BY p.name,p.id,p.lo,p.absolute_pos,p.group_no,p.word
     """), {**args, "scopes": json.dumps(scopes), "section_only": req.heading is not None,
            "take": req.offset + req.limit + 1, "page_size": req.limit + 1, "skip": req.offset})
     matches = [dict(row) for row in result.mappings()]
-    return {"matches": matches[:req.limit],
+    if not matches:
+        return {**empty, "outcome": "exhausted" if req.offset else "no_match"}
+    return {**empty, "offset": req.offset, "matches": matches[:req.limit],
             "next_offset": req.offset + req.limit if len(matches) > req.limit else None}

@@ -107,7 +107,7 @@ class TurnRun:
 
     async def search_web(self, query: str):
         if not web.safe_query(query):
-            return {"error": "查询可能包含敏感信息或非公开链接，请改用公开关键词"}
+            return {"code": "unsafe_query", "error": "查询可能包含敏感信息或非公开链接，请改用公开关键词"}
         # 单独发起无历史、无续接的检索，不向检索模型开放项目工具。
         await assert_can_spend(self.owner)
         try:
@@ -118,11 +118,17 @@ class TurnRun:
                 timeout_s=120, reasoning_effort="none", temperature=0.0,
                 system=self.web_prompt.system, user=render_user(self.web_prompt.user_template, query=query))
         except (LLMError, UpstreamCircuitOpenError):
-            return {"error": "联网服务暂不可用，未核实外部资料"}
+            return {"code": "service_unavailable", "error": "联网失败，费用待核对，本轮停止联网"}
         evidence = result.assistant or {}
         if evidence.get("incomplete") or not evidence.get("sources") or not result.content.strip():
-            return {"error": "联网未返回完整且有来源的结果，请勿声称已核实"}
-        return {"answer": result.content, "sources": evidence["sources"]}
+            return {"code": "insufficient_sources", "error": "来源不足，请勿重发或声称已核实"}
+        sources = evidence["sources"]
+        read = {s["url"] for s in sources if s.get("kind") == "read"}
+        missing = set(web.LINKS.findall(query)) - read
+        output = {"answer": result.content, "sources": sources}
+        if missing:
+            output.update(unverified_urls=sorted(missing), hint="未确认读取指定原文，勿重发或声称已核实")
+        return output
 
     async def generate(self, db, key, *, tier, system, user, messages, tools, input_basis,
                        reasoning_effort, prompt_version_id):

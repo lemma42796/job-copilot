@@ -12,7 +12,7 @@ def test_cheap_tier_uses_flash_with_thinking() -> None:
     assert cfg.model == "qwen3.8-flash"
     assert cfg.thinking_mode is True
     assert cfg.reasoning_effort == "medium"
-    assert cfg.default_timeout_s == 30.0
+    assert cfg.default_timeout_s == 60.0
 
 
 def test_standard_tier_uses_flash_with_thinking() -> None:

@@ -10,7 +10,7 @@ from jobcopilot_api.services.retrieval import RESULT_LIMIT, ROUTE_LIMIT, fuse
 
 async def rag_search(
     db: AsyncSession, project: int, owner: int, req: SemanticSearch, *,
-    revision: int | None = None, text_pool: ProjectTextPool | None = None,
+    rerank_partial: bool = True, revision: int | None = None, text_pool: ProjectTextPool | None = None,
 ) -> dict:
     scope = await resolve_scope(db, project, owner, req, revision=revision, text_pool=text_pool, hybrid=True)
     if isinstance(scope, dict):
@@ -24,7 +24,8 @@ async def rag_search(
         return vector
 
     ranking = "rrf"
-    if len(candidates) > 1:
+    if len(candidates) > 1 and (vector["status"] == "ready" or
+                                (rerank_partial and vector["status"] == "indexing")):
         order = await rerank(req.query, candidates, owner=owner, project=project)
         if order is not None:
             candidates = [candidates[i] for i in order]

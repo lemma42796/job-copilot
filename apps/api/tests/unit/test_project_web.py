@@ -36,6 +36,8 @@ async def test_qwen_web_has_no_stored_history_and_uses_reported_count(monkeypatc
     assert kwargs["store"] is False and "previous_response_id" not in kwargs
     assert kwargs["tools"] == [{"type": "web_search"}, {"type": "web_extractor"}]
     assert result.continuation is None and len(result.assistant["sources"]) == 2
+    assert {s["url"]: s["kind"] for s in result.assistant["sources"]} == {
+        "https://redis.io/": "search", "https://redis.io/docs/": "read"}
     assert result.web_usage == {"search": 2, "read": 1}
     assert web_cost(QWEN, 2, 1) == Decimal("0.008")
     final.tool_usage = {}
@@ -53,7 +55,7 @@ async def test_deepseek_web_only_exports_sources_and_text():
     provider._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     result = await provider.complete(request(DEEPSEEK))
     assert create.await_args.kwargs["tools"] == [{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}]
-    assert result.assistant == {"sources": [{"url": "https://redis.io/", "title": "Redis"}], "incomplete": False}
+    assert result.assistant == {"sources": [{"url": "https://redis.io/", "title": "Redis", "kind": "read"}], "incomplete": False}
     assert result.content == "answer" and web_cost(DEEPSEEK, 1, 1) == 0
 
 
@@ -70,3 +72,7 @@ async def test_web_rejects_sensitive_queries_and_unverified_answers(monkeypatch)
     kwargs = complete.await_args.kwargs
     assert kwargs["cache_response"] is False and kwargs["user"] == "Redis release"
     assert "messages" not in kwargs and "continuation" not in kwargs
+    url = "https://redis.io/"
+    complete.return_value.assistant = {"sources": [{"url": url, "kind": "search"}]}
+    result = await project_turn.TurnRun.search_web(run, url)
+    assert result["unverified_urls"] == [url]

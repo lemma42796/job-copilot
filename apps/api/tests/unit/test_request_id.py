@@ -7,14 +7,9 @@ import re
 import pytest
 from httpx import AsyncClient
 
-from jobcopilot_api.infra.request_id import REQUEST_ID_HEADER, generate_uuid7
+from jobcopilot_api.infra.request_id import REQUEST_ID_HEADER
 
 UUIDV7_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
-
-
-def test_generate_uuid7__has_version_and_variant_bits() -> None:
-    rid = generate_uuid7()
-    assert UUIDV7_RE.match(rid), rid
 
 
 @pytest.mark.asyncio

@@ -11,7 +11,7 @@ from jobcopilot_api.infra.redis_client import close_redis, redis_client
 from jobcopilot_api.llm.client import BaseLLMClient, ProviderRequest, ProviderResponse
 from jobcopilot_api.llm.errors import LLMTimeoutError
 from jobcopilot_api.llm.quota import Quota, Reservation
-from jobcopilot_api.settings import settings
+from jobcopilot_api.settings import QuotaGroup, settings
 
 pytestmark = pytest.mark.asyncio
 
@@ -119,12 +119,17 @@ async def test_sentinel_discovers_new_primary_and_closes_pools(monkeypatch) -> N
         node.aclose.assert_awaited_once()
 
 
-async def test_two_clients_share_send_gap_and_deduplicate_settlement(monkeypatch) -> None:
+@pytest.fixture
+def isolated_quota(monkeypatch):
     url = os.getenv("TEST_REDIS_URL")
     if not url:
         pytest.skip("requires an isolated TEST_REDIS_URL")
     monkeypatch.setattr(settings, "llm_redis_url", url)
     monkeypatch.setattr(settings, "llm_warmup_seconds", 0)
+    monkeypatch.setattr(settings, "llm_quota_account", uuid4().hex)
+
+
+async def test_two_clients_share_send_gap_and_deduplicate_settlement(monkeypatch, isolated_quota) -> None:
     monkeypatch.setattr(settings, "llm_rpm", 60)
     a, b = Quota(), Quota()
     key = f"test:{{{uuid4().hex}}}"
@@ -143,3 +148,79 @@ async def test_two_clients_share_send_gap_and_deduplicate_settlement(monkeypatch
         await a.redis.delete(key, key+"a", key+"b")
         await a.redis.aclose()
         await b.redis.aclose()
+
+
+async def test_group_admission_charges_only_on_success(monkeypatch, isolated_quota):
+    group = QuotaGroup(models=["a", "b"], rpm=60, tpm=100, concurrency=1)
+    monkeypatch.setattr(settings, "llm_quota_groups", {"shared": group})
+    first, second = Quota(), Quota()
+    key = first.keys["a"]
+    pending = key + ":retry"
+    try:
+        await first.redis.hset(key, mapping={"balance": 100})
+        async with AsyncExitStack() as stack:
+            grant = await first.acquire("a", 60, stack, None)
+            assert second.keys["b"] == grant.key
+            # Simulate a lost grant reply and then a full semaphore with RPM available.
+            assert await first.run(key, grant.ticket, "reserve", 60) == 0
+            await first.redis.hdel(key, "next")
+            assert await second.run(key, pending, "reserve", 10) > 0
+            assert not await first.redis.hexists(key, "next")
+            assert not await first.redis.exists(pending)
+            assert 40 <= float(await first.redis.hget(key, "balance")) < 50
+            grant.actual = 60
+        assert await second.run(key, pending, "reserve", 80) > 0
+        assert await second.run(key, pending, "reserve", 30) == 0
+        await second.run(key, pending, "settle", 0)
+        assert await first.run(key, key + ":blocked", "reserve", 1) > 0
+    finally:
+        await first.redis.delete(key, key + ":leases", pending, key + ":blocked")
+        await close_redis(first.redis)
+        await close_redis(second.redis)
+
+
+async def test_expired_lease_cannot_displace_new_owner(monkeypatch, isolated_quota):
+    monkeypatch.setattr(settings, "llm_quota_groups", {
+        "shared": QuotaGroup(models=["a", "b"], concurrency=1),
+        "separate": QuotaGroup(models=["c"], concurrency=1),
+    })
+    first, second = Quota(), Quota()
+    try:
+        async with AsyncExitStack() as stack:
+            old = await first.acquire("a", settings.llm_tpm + 1, stack, None)
+            other = await second.acquire("c", 1, stack, None)
+            assert other.key != old.key
+            leases = old.key + ":leases"
+            assert await first.run(old.key, old.ticket, "renew", 0) == 0
+            await first.redis.zadd(leases, {old.ticket: 0})
+            async with asyncio.timeout(2):
+                current = await second.acquire("b", 1, stack, None)
+            assert current.key == old.key
+            assert await first.run(old.key, old.ticket, "renew", 0) < 0
+            await old.settle()
+            assert await second.redis.zcard(leases) == 1
+            assert await second.redis.zscore(leases, current.ticket) is not None
+        assert await first.redis.zcard(leases) == 0
+    finally:
+        await close_redis(first.redis)
+        await close_redis(second.redis)
+
+
+async def test_tpm_only_group_does_not_inherit_send_gap(monkeypatch, isolated_quota):
+    monkeypatch.setattr(settings, "llm_rpm", 1)
+    monkeypatch.setattr(settings, "llm_quota_groups", {
+        "tokens": QuotaGroup(models=["a"], tpm=100),
+    })
+    quota = Quota()
+    key = quota.keys["a"]
+    try:
+        await quota.redis.hset(key, mapping={"balance": 100})
+        async with AsyncExitStack() as stack, asyncio.timeout(2):
+            for _ in range(2):
+                ticket = await quota.acquire("a", 40, stack, None)
+                ticket.actual = 45
+                await ticket.settle()
+            assert await quota.run(key, key + ":blocked", "reserve", 20) > 0
+    finally:
+        await quota.redis.delete(key, key + ":blocked")
+        await close_redis(quota.redis)

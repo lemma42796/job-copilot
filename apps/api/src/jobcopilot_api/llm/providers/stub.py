@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from functools import cache
+from pathlib import Path
 from typing import Any
 
 from jobcopilot_api.llm.client import (
@@ -46,15 +48,62 @@ def _project_reply(request: ProviderRequest) -> str:
     return _GENERIC_CONTENT
 
 
-def _loadtest_decision(request: ProviderRequest) -> dict[str, Any] | None:
+def _loadtest_prompt(request: ProviderRequest) -> str:
     if (settings.env != "test" or not settings.stub_project_chat_loadtest
             or request.feature != "project_chat"
             or not request.system.startswith("你是一对一面试教练。")):
-        return None
+        return ""
     context, _ = json.JSONDecoder().raw_decode(request.user.lstrip())
-    if not context["request"].startswith(_LOADTEST_PREFIX):
+    return context["request"]
+
+
+@cache
+def _samples():
+    return json.loads(Path(__file__).with_name("project_chat_samples.json").read_text(encoding="utf-8"))
+
+
+async def _replay(request: ProviderRequest, prompt: str, on_token: OnTokenCallback | None) -> ProviderResponse:
+    _, _, profile, index, _ = prompt.split(" ", 4)
+    data = _samples()[profile]
+    if (request.model, request.reasoning_effort) != (data["model"], data["effort"]):
+        raise ValueError("压测模型或推理档位与采样不一致")
+    sample = data["samples"][int(index)]
+    # 独立空会话。一次 assistant 决策可包含多个工具，按决策次数推进。
+    messages = request.messages or []
+    step = sum(m["role"] == "assistant" for m in messages)
+    for message in reversed(messages):
+        if message["role"] != "tool":
+            break
+        if "error" in json.loads(message["content"]):
+            raise ValueError("压测工具执行失败，无法继续回放")
+    call = sample["calls"][step]
+    tools = call["tools"]
+    content = "" if tools else sample["reply"]
+    message: dict[str, Any] = {"role": "assistant", "content": content}
+    if tools:
+        message["tool_calls"] = [
+            {"id": f"stub_{step}_{i}", "type": "function",
+             "function": {"name": tool["name"], "arguments": json.dumps(tool["arguments"], ensure_ascii=False)}}
+            for i, tool in enumerate(tools)
+        ]
+    # frames 记录距最后一帧的毫秒数和累计字数。分片已包含在末次模型耗时中。
+    remaining = call["latency_ms"]
+    if content and on_token:
+        start = 0
+        for before_end, end in sample["frames"]:
+            await asyncio.sleep((remaining - before_end) / 1000)
+            await on_token(content[start:end])
+            start, remaining = end, before_end
+    if remaining:
+        await asyncio.sleep(remaining / 1000)
+    return ProviderResponse(content=content, assistant=message, tokens_in=call["tokens_in"],
+                            tokens_out=call["tokens_out"], cached_tokens=call["cached_tokens"])
+
+
+def _loadtest_decision(request: ProviderRequest, prompt: str) -> dict[str, Any] | None:
+    if not prompt.startswith(_LOADTEST_PREFIX):
         return None
-    if context["request"].startswith(f"{_LOADTEST_PREFIX} [direct] "):
+    if prompt.startswith(f"{_LOADTEST_PREFIX} [direct] "):
         return {"reply": "队列暂存待处理的任务，Worker 按可用并发取出并执行。"}
     observations = []
     if request.messages and request.messages[-1]["role"] == "tool":
@@ -76,8 +125,8 @@ def _loadtest_decision(request: ProviderRequest) -> dict[str, Any] | None:
     return {}  # 工具未找到夹具，Agent 会将本轮标为失败。
 
 
-async def _native_response(request, on_token):
-    decision = _loadtest_decision(request)
+async def _native_response(request, on_token, prompt):
+    decision = _loadtest_decision(request, prompt)
     if decision is None:
         decision = {"reply": "stub 教练回复"}
     content = decision.get("reply", "")
@@ -110,8 +159,11 @@ class StubProvider(Provider):
     ) -> ProviderResponse:
         if request.tools:
             async with _upstream_slot():
+                prompt = _loadtest_prompt(request)
+                if prompt.startswith(f"{_LOADTEST_PREFIX} [replay] "):
+                    return await _replay(request, prompt, on_token)
                 await asyncio.sleep(settings.stub_latency_s)
-                return await _native_response(request, on_token)
+                return await _native_response(request, on_token, prompt)
         if on_token is None:
             await stub_upstream_call()
             content = _project_reply(request)
