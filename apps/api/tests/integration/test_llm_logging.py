@@ -548,7 +548,12 @@ async def test_rag_scope_index_and_settlement(funded_user, sessionmaker_, monkey
         with pytest.raises(HTTPException) as exc:
             await rag_search(db, project, funded_user, req, revision=1)
         assert exc.value.status_code == 409
-        await search_notes(db, project, funded_user, SearchNotes(groups=[["消息"]]))
+        first = await search_notes(db, project, funded_user, SearchNotes(groups=[["消息"]], limit=1))
+        assert first["next_offset"] == 1 and first["matches"][0]["line"] == 2
+        rest = await search_notes(db, project, funded_user, SearchNotes(groups=[["消息"]], offset=1))
+        assert rest["next_offset"] is None and [m["line"] for m in rest["matches"]] == [4, 6]
+        scoped = await search_notes(db, project, funded_user, SearchNotes(groups=[["消息"]], heading="目标"))
+        assert [m["line"] for m in scoped["matches"]] == [2, 4]
         client.post.assert_not_awaited()
 
         result = await rag_search(db, project, funded_user, req, revision=0)
@@ -688,3 +693,20 @@ async def test_deepseek_usage_charge(funded_user, sessionmaker_, monkeypatch, ho
         assert Decimal(minimum) <= row.reserved_cny < Decimal(minimum) + Decimal("0.001")
         assert (await db.execute(sa.text("SELECT balance_cny, frozen_cny FROM user_balances WHERE user_id=:u"),
                                  {"u": funded_user})).one() == (1 - Decimal(amount), 0)
+
+
+@pytest.mark.integration
+async def test_new_project_memory(funded_user, sessionmaker_):
+    from jobcopilot_api.project_memory import PROJECT_GUIDE
+    from jobcopilot_api.routers.projects import ProjectInput, create_project
+
+    async with sessionmaker_() as db:
+        project = await create_project(ProjectInput(name="复习"), db, funded_user)
+    async with sessionmaker_() as db:
+        documents = await db.execute(sa.text("""
+            SELECT name, content, agent_writable FROM project_documents WHERE project_id=:project
+        """), {"project": project["id"]})
+        assert documents.all() == [("AGENTS.md", PROJECT_GUIDE, True)]
+        assert await db.scalar(sa.text("""
+            SELECT count(*) FROM project_sessions WHERE project_id=:project AND is_default
+        """), {"project": project["id"]}) == 1

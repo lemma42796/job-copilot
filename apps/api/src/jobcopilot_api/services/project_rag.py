@@ -10,7 +10,7 @@ from jobcopilot_api.services.retrieval import RESULT_LIMIT, ROUTE_LIMIT, fuse
 
 async def rag_search(
     db: AsyncSession, project: int, owner: int, req: SemanticSearch, *,
-    revision: int, text_pool: ProjectTextPool | None = None,
+    revision: int | None = None, text_pool: ProjectTextPool | None = None,
 ) -> dict:
     scope = await resolve_scope(db, project, owner, req, revision=revision, text_pool=text_pool, hybrid=True)
     if isinstance(scope, dict):

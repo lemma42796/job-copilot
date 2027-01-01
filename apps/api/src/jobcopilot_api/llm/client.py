@@ -23,6 +23,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_UP, Decimal
+from functools import lru_cache
 from time import monotonic, time_ns
 from typing import Any, Protocol
 
@@ -41,7 +42,7 @@ from tenacity.wait import wait_base
 from jobcopilot_api.infra import telemetry
 from jobcopilot_api.llm.quota import Quota
 from jobcopilot_api.settings import settings
-from jobcopilot_api.llm import breaker
+from jobcopilot_api.llm import breaker, web
 from jobcopilot_api.llm.cache_key import compute_cache_key
 from jobcopilot_api.llm import semantic_cache
 from jobcopilot_api.llm.cache_store import CacheStore, NoopCacheStore
@@ -51,7 +52,7 @@ from jobcopilot_api.llm.errors import (
     LLMTimeoutError,
     LLMUpstreamError,
 )
-from jobcopilot_api.llm.pricing import cost_for, deepseek_quote, generation_rates
+from jobcopilot_api.llm.pricing import cost_for, deepseek_quote, generation_rates, web_cost
 from jobcopilot_api.llm.tiers import DEEPSEEK, ChatModel, ReasoningEffort, Tier, generation_config
 
 logger = structlog.get_logger(__name__)
@@ -84,11 +85,14 @@ class ProviderRequest:
     max_tokens: int = 4096
     temperature: float | None = None  # docs/TECH_DESIGN.md:agent 显式传不依赖默认
     # 调用方 feature 名(query_rewriter / quiz_generator / ...)。生产
-    # provider 不看它;StubProvider 靠它分发预构响应(P8 压测)。
+    # 用于区分项目对话和其他调用。
     feature: str = ""
     billing: dict[str, Any] | None = None
     messages: list[ChatMessage] | None = None
     reasoning_effort: str | None = None
+    # None 为普通请求，空字典为新会话，非空字典用于验证服务端续接点。
+    continuation: dict[str, Any] | None = None
+    tools: list[dict[str, Any]] | None = None
 
     @property
     def breaker_name(self) -> str:
@@ -104,6 +108,10 @@ class ProviderResponse:
     cache_creation_input_tokens: int = 0
     provider_id: str | None = None
     cost_cny: Decimal = Decimal(0)
+    continuation: dict[str, Any] | None = None
+    assistant: ChatMessage | None = None
+    input_transport: dict[str, Any] | None = None
+    web_usage: dict[str, int | None] | None = None
 
 
 class Provider(Protocol):
@@ -154,6 +162,9 @@ class LLMResult:
     metadata: dict[str, Any] = field(default_factory=dict)
     """Agent-specific runtime metadata that should not be persisted in
     `llm_calls`, e.g. tool ref-id maps used by a service post-processor."""
+    first_input_tokens: int = 0  # 原始请求的用量，不含结构化输出修复。
+    continuation: dict[str, Any] | None = None
+    assistant: ChatMessage | None = None
 
 
 @dataclass
@@ -194,6 +205,8 @@ class LLMClient(Protocol):
         system: str,
         user: str,
         messages: list[ChatMessage] | None = None,
+        continuation: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
         response_schema: type[BaseModel] | None = None,
         cache_system: bool = True,
         cache_response: bool = True,
@@ -246,34 +259,22 @@ _SCHEMA_RETRY_PREAMBLE = (
 )
 
 
-def _augment_with_schema(user: str, schema: type[BaseModel]) -> str:
-    """Inline the schema into the user message for json_object mode.
-
-    DashScope's OpenAI-compat endpoint (as of 2026-05) does not accept
-    `response_format={"type":"json_schema"}`; we ride on `json_object` and
-    pass the schema in the prompt. The Pydantic class is the source of
-    truth — `model_json_schema()` is regenerated each call to keep this
-    in sync if the schema evolves.
-    """
+@lru_cache(maxsize=64)
+def schema_instruction(schema: type[BaseModel]) -> str:
+    """Keep the inline JSON schema identical for budgeting and both request formats."""
     schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False, indent=2)
-    return f"{user}\n\nRespond with a single JSON object that matches this schema:\n{schema_json}"
+    return f"Respond with a single JSON object that matches this schema:\n{schema_json}"
+
+
+def _augment_with_schema(user: str, schema: type[BaseModel]) -> str:
+    return f"{user}\n\n{schema_instruction(schema)}"
 
 
 def _augment_messages_with_schema(
     messages: list[ChatMessage],
     schema: type[BaseModel],
 ) -> list[ChatMessage]:
-    schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False, indent=2)
-    return [
-        *messages,
-        {
-            "role": "user",
-            "content": (
-                "Respond with a single JSON object that matches this schema:\n"
-                f"{schema_json}"
-            ),
-        },
-    ]
+    return [*messages, {"role": "user", "content": schema_instruction(schema)}]
 
 
 def _retry_prompt(user: str, schema: type[BaseModel], bad_content: str) -> str:
@@ -341,7 +342,10 @@ class _CallAccumulator:
     content: str = ""
     parsed: BaseModel | None = None
     cost_cny: Decimal = Decimal(0)
+    first_input_tokens: int = 0
     schema_attempt: int = 0  # 0 first try, 1 retry-with-schema-reminder
+    continuation: dict[str, Any] | None = None
+    assistant: ChatMessage | None = None
 
 
 DEFAULT_RETRY_ATTEMPTS = 3
@@ -412,6 +416,8 @@ class BaseLLMClient:
         system: str = "",
         user: str = "",
         messages: list[ChatMessage] | None = None,
+        continuation: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
         response_schema: type[BaseModel] | None = None,
         cache_system: bool = True,
         cache_response: bool = True,
@@ -441,18 +447,25 @@ class BaseLLMClient:
         response_format: dict[str, Any] | None = (
             {"type": "json_object"} if response_schema is not None else None
         )
-        first_messages = (
-            _augment_messages_with_schema(messages, response_schema)
-            if messages is not None and response_schema is not None
-            else messages
-        )
+        first_messages = messages
+        if messages is not None and response_schema is not None:
+            if continuation is not None and messages and messages[0]["role"] == "system":
+                # 固定约束放在开头，避免每步在工具结果后追加一条 schema。
+                first_messages = [
+                    {**messages[0], "content": _augment_with_schema(messages[0]["content"], response_schema)},
+                    *messages[1:],
+                ]
+            else:
+                first_messages = _augment_messages_with_schema(messages, response_schema)
         first_user = (
             _augment_with_schema(user, response_schema)
             if messages is None and response_schema is not None
             else user
         )
         # 结构化预览可用完整的缓存结果更新页面。纯文本流仍跳过缓存。
-        can_cache = cache_response and (
+        if tools and response_schema:
+            raise ValueError("工具调用不能同时使用结构化回复模板")
+        can_cache = not tools and cache_response and (
             on_token is None or (response_schema is not None and on_stream_reset is not None)
         )
         cache_key_user = cache_key = ""
@@ -519,11 +532,13 @@ class BaseLLMClient:
                         max_tokens=effective_max_tokens,
                         temperature=temperature,
                         messages=first_messages,
+                        continuation=continuation, tools=tools,
                         feature=feature,
                     ),
                     on_token=on_token,
                     on_stream_reset=on_stream_reset,
                 )
+                acc.first_input_tokens = resp.tokens_in
                 self._absorb(acc, resp)
 
                 if response_schema is not None:
@@ -729,6 +744,8 @@ class BaseLLMClient:
             cost = cost_for(model=request.model, tokens_in=response.tokens_in, tokens_out=response.tokens_out,
                             cached_tokens=response.cached_tokens, quote=quote,
                             cache_creation_input_tokens=response.cache_creation_input_tokens)
+            if response.web_usage:
+                cost += web_cost(request.model, response.web_usage["search"] or 0, response.web_usage["read"] or 0)
             return replace(response, cost_cny=cost)
 
         if request.billing is None:
@@ -741,10 +758,15 @@ class BaseLLMClient:
         # 保守估计输入，含消息包装和图片。最终以供应商返回的用量为准。
         payload = request.messages or [request.system, request.user]
         size = len(json.dumps(payload, ensure_ascii=False).encode()) + 32 * len(payload)
+        if request.tools:
+            size += len(json.dumps(request.tools, ensure_ascii=False).encode())
         rates = generation_rates(request.model, quote)
         options = completion_options(request)
         output_limit = options.get("max_completion_tokens", options.get("max_tokens", request.max_tokens))
         estimate = (size * max(rates.in_, rates.cache_creation_in) + output_limit * rates.out) / 1_000_000
+        if request.feature == web.FEATURE:
+            # 给服务端检索补入的网页正文与搜索费预留额度，实际按返回用量结算。
+            estimate += 32768 * rates.in_ / 1_000_000 + web_cost(request.model, 4, 4)
         call = LlmCall(**request.billing, model=request.model, feature=request.feature,
                        thinking_mode=request.thinking_mode, billing_channel="generation")
         if quote:
@@ -770,6 +792,8 @@ class BaseLLMClient:
                 {"role": "user", "content": request.user},
             ]
             size = len(json.dumps(messages, ensure_ascii=False).encode())
+            if request.tools:
+                size += len(json.dumps(request.tools, ensure_ascii=False).encode())
             try:
                 async with asyncio.timeout(settings.llm_wait_seconds):
                     gate = self._concurrency_gate_factory() if self._concurrency_gate_factory else None
@@ -834,6 +858,8 @@ class BaseLLMClient:
         acc.cached_tokens += resp.cached_tokens
         acc.cache_creation_input_tokens += resp.cache_creation_input_tokens
         acc.content = resp.content
+        acc.continuation = resp.continuation
+        acc.assistant = resp.assistant
 
     @staticmethod
     def _build_result(
@@ -856,6 +882,8 @@ class BaseLLMClient:
         return LLMResult(
             content=acc.content,
             parsed=acc.parsed,
+            first_input_tokens=acc.first_input_tokens,
+            continuation=acc.continuation, assistant=acc.assistant,
             tokens_in=acc.tokens_in,
             tokens_out=acc.tokens_out,
             cached_tokens=acc.cached_tokens,

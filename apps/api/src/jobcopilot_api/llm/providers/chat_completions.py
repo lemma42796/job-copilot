@@ -24,7 +24,41 @@ from jobcopilot_api.llm.client import (
     ProviderResponse,
 )
 from jobcopilot_api.llm.errors import LLMAuthError, LLMTimeoutError, LLMUpstreamError
+from jobcopilot_api.llm import web
 from jobcopilot_api.llm.providers.options import completion_options
+from jobcopilot_api.llm.tiers import DEEPSEEK
+
+
+class AssistantStream:
+    """只将正文传给预览，按 index 分别拼接各个调用的参数。"""
+
+    def __init__(self):
+        self.calls = {}
+        self.reasoning = []
+        self.finish = None
+
+    def add(self, delta):
+        if reasoning := getattr(delta, "reasoning_content", None):
+            self.reasoning.append(reasoning)
+        for index, item in enumerate(getattr(delta, "tool_calls", None) or []):
+            call = self.calls.setdefault(getattr(item, "index", index), {
+                "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+            if item.id:
+                call["id"] = item.id
+            if item.function:
+                fn = call["function"]
+                fn["name"] += item.function.name or ""
+                fn["arguments"] += item.function.arguments or ""
+
+    def message(self, content, model):
+        result = {"role": "assistant", "content": content}
+        if self.calls:
+            result["tool_calls"] = [self.calls[i] for i in sorted(self.calls)]
+        if model == DEEPSEEK and self.reasoning:
+            result["reasoning_content"] = "".join(self.reasoning)
+        if self.finish not in ("stop", "tool_calls"):
+            result["incomplete"] = True
+        return result
 
 
 def _read_cached_tokens(usage: Any) -> int:
@@ -79,6 +113,12 @@ class ChatCompletionsProvider(Provider):
             "timeout": request.timeout_s,
             **completion_options(request),
         }
+        if request.feature == web.FEATURE:
+            if request.model != DEEPSEEK or on_token is not None:
+                raise ValueError("联网查询需要 DeepSeek 非流式请求")
+            kwargs["tools"] = [{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}]
+        elif request.tools:
+            kwargs["tools"] = request.tools
         if request.response_format is not None:
             kwargs["response_format"] = request.response_format
 
@@ -110,10 +150,19 @@ class ChatCompletionsProvider(Provider):
 
         choice = resp.choices[0]
         content = choice.message.content or ""
+        assistant = None
+        web_usage = None
+        if request.feature == web.FEATURE:
+            assistant, web_usage = web.deepseek_result(choice.message, choice.finish_reason == "stop")
+        elif request.tools:
+            output = AssistantStream()
+            output.add(choice.message)
+            output.finish = choice.finish_reason
+            assistant = output.message(content, request.model)
         usage = resp.usage
         if usage is None:  # 计费层将缺失用量的请求送人工核账
             return ProviderResponse(
-                content=content,
+                content=content, assistant=assistant, web_usage=web_usage,
                 provider_id=getattr(resp, "id", None),
                 tokens_in=0,
                 tokens_out=0,
@@ -121,7 +170,7 @@ class ChatCompletionsProvider(Provider):
                 cache_creation_input_tokens=0,
             )
         return ProviderResponse(
-            content=content,
+            content=content, assistant=assistant, web_usage=web_usage,
             provider_id=getattr(resp, "id", None),
             tokens_in=int(usage.prompt_tokens),
             tokens_out=int(usage.completion_tokens),
@@ -143,6 +192,7 @@ class ChatCompletionsProvider(Provider):
         语义对齐;这里依赖此行为,若 provider 不返回 usage 则降级到 0
         (与非流式 `usage is None` 分支一致)。"""
         stream_kwargs = {**kwargs, "stream": True, "stream_options": {"include_usage": True}}
+        output = AssistantStream()
         content_parts: list[str] = []
         tokens_in = 0
         tokens_out = 0
@@ -162,10 +212,14 @@ class ChatCompletionsProvider(Provider):
                     if not chunk.choices:
                         continue
                     delta = chunk.choices[0].delta
+                    if kwargs.get("tools"):
+                        output.add(delta)
+                        output.finish = chunk.choices[0].finish_reason or output.finish
                     piece = getattr(delta, "content", None)
                     if piece:
                         content_parts.append(piece)
-                        await on_token(piece)
+                        if not output.calls:
+                            await on_token(piece)
             finally:
                 await stream.close()
         except (APITimeoutError, APIConnectionError) as e:
@@ -190,6 +244,7 @@ class ChatCompletionsProvider(Provider):
 
         return ProviderResponse(
             content="".join(content_parts),
+            assistant=output.message("".join(content_parts), kwargs["model"]) if kwargs.get("tools") else None,
             provider_id=provider_id,
             tokens_in=tokens_in,
             tokens_out=tokens_out,

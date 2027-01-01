@@ -46,8 +46,10 @@ const toolLabels = new Map([
   ['read_section', '读取项目资料'],
   ['list_files', '查看文件列表'],
   ['search_notes', '检索项目资料'],
-  ['semantic_search', '语义检索项目资料'],
   ['rag_search', '混合检索项目资料'],
+  ['web_search', '联网查阅公开资料'],
+  ['edits', '暂存文档修改'],
+  ['save_jobs', '暂存岗位信息'],
 ]);
 
 function ToolActivity({ tool, tool_state: state }: ToolStatus) {

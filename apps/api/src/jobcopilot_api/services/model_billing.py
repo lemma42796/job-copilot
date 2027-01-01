@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 from time import monotonic
 from typing import Any, Protocol, TypeVar
 
 import sqlalchemy as sa
 import structlog
+from fastapi import HTTPException
 
 from jobcopilot_api.infra.db import get_sessionmaker
 from jobcopilot_api.llm.errors import LLMAuthError, LLMUpstreamError
@@ -18,6 +20,24 @@ from jobcopilot_api.services.billing_service import InsufficientBalanceError, ge
 
 log = structlog.get_logger(__name__)
 UNIT = Decimal("0.000001")
+
+
+# 随 Worker 协程传播到生成、摘要、向量查询和精排。异步索引任务独立计费。
+turn_budget: ContextVar[tuple[str, Decimal] | None] = ContextVar("turn_budget", default=None)
+
+
+async def check_turn_budget(db, call: LlmCall, amount: Decimal) -> None:
+    budget = turn_budget.get()
+    if budget is None:
+        return
+    trace, limit = budget
+    call.trace_id = trace
+    # 此时已锁定账户行。新事务能看到同一回合上次冻结，包括切换 Worker 前的请求。
+    prior = await db.scalar(sa.select(sa.func.coalesce(sa.func.sum(sa.case(
+        (LlmCall.billing_status.in_(("reserved", "review")), LlmCall.reserved_cny),
+        else_=LlmCall.cost_cny)), 0)).where(LlmCall.trace_id == trace, LlmCall.user_id == call.user_id))
+    if prior + amount > limit:
+        raise HTTPException(422, "本次请求预估费用超过本轮剩余预算，未提交修改")
 
 
 class Usage(Protocol):
@@ -42,6 +62,7 @@ async def reserve(call: LlmCall, estimate: Decimal) -> int:
         if owner is None:
             balance = await get_balance(db, call.user_id)
             raise InsufficientBalanceError("可用余额不足以预留本次模型费用", balance_cny=balance.balance_cny)
+        await check_turn_budget(db, call, amount)
         call.billing_status = "reserved"
         call.reserved_cny = amount
         call.success = False
@@ -115,7 +136,14 @@ async def metered(
     metadata = dict(call.metadata_json or {})
     if provider_id := getattr(result, "provider_id", None):
         metadata["provider_id"] = provider_id
-    await record_result(call_id, price(result) if result.tokens_in else None, metadata_json=metadata,
+    if transport := getattr(result, "input_transport", None):
+        metadata["input_transport"] = transport
+    amount = price(result) if result.tokens_in else None
+    if web_usage := getattr(result, "web_usage", None):
+        metadata["web_usage"] = web_usage
+        if web_usage["search"] is None:
+            amount = None  # 缺失收费搜索次数时保留冻结，等待账单核对。
+    await record_result(call_id, amount, metadata_json=metadata,
                         success=True, tokens_in=result.tokens_in, tokens_out=getattr(result, "tokens_out", 0),
                         cached_tokens=getattr(result, "cached_tokens", 0),
                         cache_creation_input_tokens=getattr(result, "cache_creation_input_tokens", 0),

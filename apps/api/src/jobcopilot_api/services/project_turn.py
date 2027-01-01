@@ -2,29 +2,22 @@
 import json
 from dataclasses import dataclass, field
 from time import monotonic
-from typing import Any
 from uuid import UUID
 
 from fastapi import HTTPException
-from pydantic import BaseModel, Field
-from pydantic_core import from_json
 from sqlalchemy import text
 
 from jobcopilot_api.infra.project_live_preview import Preview
 from jobcopilot_api.infra.llm import get_llm_client
-from jobcopilot_api.infra.prompts import LoadedPrompt
-from jobcopilot_api.llm.tiers import QWEN, ChatModel
+from jobcopilot_api.infra.prompts import LoadedPrompt, render_user
+from jobcopilot_api.llm import web
+from jobcopilot_api.llm.breaker import UpstreamCircuitOpenError
+from jobcopilot_api.llm.errors import LLMError
+from jobcopilot_api.llm.tiers import QWEN, ChatModel, Tier
 from jobcopilot_api.services.billing_service import assert_can_spend
 from jobcopilot_api.services.project_sessions import add_event, rows
 
 PREVIEW_INTERVAL = 0.15
-PREVIEW_PARSE_INTERVAL = 0.04
-
-
-class VisibleOutput(BaseModel):
-    reasoning_summary: str = Field(default="", description=(
-        "先输出此字段。用一两句话概述用户可见的依据和处理思路。模拟面试出题时只说明考察方向。"
-    ))
 
 
 class RunStopped(Exception):
@@ -40,8 +33,10 @@ class TurnRun:
     token: UUID
     lease: UUID
     summary_prompt: LoadedPrompt
+    web_prompt: LoadedPrompt
     steps: dict = field(default_factory=dict)
     chat_model: ChatModel = QWEN
+    continuation: dict = field(default_factory=dict)
     preview: Preview = field(init=False)
 
     def __post_init__(self):
@@ -91,85 +86,88 @@ class TurnRun:
         self.steps[key] = result
         return result
 
-    def clear_reply_preview(self):
-        self.preview.update(self.preview.current[0], "")
-
-    async def model(self, db, key, schema: type[BaseModel], *, tier, system="", user="",
-                    temperature=0.0, reasoning_effort=None, prompt_version_id=None, max_tokens=None,
-                    messages=None, preview_field: str | None = None):
-        pieces: list[str] = []
-        attempt = 0
-        published = ("", "")
-        last_update = 0.0
-        next_parse = 0.0
-
-        async def reset_preview():
-            nonlocal attempt, published, last_update, next_parse
-            if attempt:
-                self.preview.update("", "")
-            attempt += 1
-            pieces.clear()
-            published = ("", "")
-            last_update = 0.0
-            next_parse = 0.0
-
-        def visible(data: dict) -> tuple[str, str]:
-            summary = data.get("reasoning_summary")
-            reply = data.get(preview_field) if preview_field is not None else None
-            return (summary if isinstance(summary, str) else "", reply if isinstance(reply, str) else "")
-
-        async def stream_preview(piece: str):
-            nonlocal published, last_update, next_parse
-            pieces.append(piece)
-            now = monotonic()
-            if now < next_parse:
-                return
-            next_parse = now + PREVIEW_PARSE_INTERVAL
-            try:
-                data = from_json("".join(pieces), allow_partial="trailing-strings")
-            except ValueError:
-                return
-            if not isinstance(data, dict):
-                return
-            snapshot = visible(data)
-            first_text = any(current.strip() and not previous.strip()
-                             for current, previous in zip(snapshot, published, strict=True))
-            if snapshot != published and (first_text or now - last_update >= PREVIEW_INTERVAL):
-                self.preview.update(*snapshot)
-                published, last_update = snapshot, now
-
+    async def model(self, db, key, schema, *, tier, system, user, reasoning_effort, prompt_version_id, max_tokens):
+        """摘要仍使用独立的结构化输出。"""
         async def perform():
             await assert_can_spend(self.owner)
-            options: dict[str, Any] = {"messages": messages, "cache_response": False} if messages is not None else {}
-            if preview_field is not None:
-                options.update(on_token=stream_preview, on_stream_reset=reset_preview)
             result = await get_llm_client().complete(
-                feature="project_chat", model=self.chat_model, tier=tier, user_id=self.owner, related_id=self.project_id,
-                related_entity="project", trace_id=self.token.hex, system=system, user=user,
-                temperature=temperature, response_schema=schema, reasoning_effort=reasoning_effort,
-                prompt_version_id=prompt_version_id, max_tokens=max_tokens, **options)
+                feature="project_chat", model=self.chat_model, tier=tier, user_id=self.owner,
+                related_id=self.project_id, related_entity="project", trace_id=self.token.hex, system=system,
+                user=user, temperature=0.0, response_schema=schema, reasoning_effort=reasoning_effort,
+                prompt_version_id=prompt_version_id, max_tokens=max_tokens)
             if not isinstance(result.parsed, schema):
-                raise HTTPException(502, "模型回复格式异常，请重新发送")
+                raise HTTPException(502, "模型摘要格式异常")
             return {"output": result.parsed.model_dump(mode="json"), "model": result.model,
                     "tokens_in": result.tokens_in, "tokens_out": result.tokens_out,
                     "cost_cny": str(result.cost_cny), "trace_id": self.token.hex}
 
         result = await self.step(db, key, "model_result", perform, details={
             "prompt_version_id": prompt_version_id, "schema": schema.__name__})
-        output = schema.model_validate(result["output"])
-        if preview_field is not None:
-            self.preview.update(*visible(output.model_dump()))
-        return output
+        return schema.model_validate(result["output"])
+
+    async def search_web(self, query: str):
+        if not web.safe_query(query):
+            return {"error": "查询可能包含敏感信息或非公开链接，请改用公开关键词"}
+        # 单独发起无历史、无续接的检索，不向检索模型开放项目工具。
+        await assert_can_spend(self.owner)
+        try:
+            result = await get_llm_client().complete(
+                feature=web.FEATURE, model=self.chat_model, tier=Tier.STANDARD, user_id=self.owner,
+                related_id=self.project_id, related_entity="project", trace_id=self.token.hex,
+                prompt_version_id=self.web_prompt.id, cache_response=False, max_tokens=2048,
+                timeout_s=120, reasoning_effort="none", temperature=0.0,
+                system=self.web_prompt.system, user=render_user(self.web_prompt.user_template, query=query))
+        except (LLMError, UpstreamCircuitOpenError):
+            return {"error": "联网服务暂不可用，未核实外部资料"}
+        evidence = result.assistant or {}
+        if evidence.get("incomplete") or not evidence.get("sources") or not result.content.strip():
+            return {"error": "联网未返回完整且有来源的结果，请勿声称已核实"}
+        return {"answer": result.content, "sources": evidence["sources"]}
+
+    async def generate(self, db, key, *, tier, system, user, messages, tools, input_basis,
+                       reasoning_effort, prompt_version_id):
+        async def perform():
+            await assert_can_spend(self.owner)
+            pieces = []
+            last_update = 0.0
+
+            async def reset():
+                nonlocal last_update
+                pieces.clear()
+                last_update = 0.0
+                self.preview.update("", "")
+
+            async def stream(piece):
+                nonlocal last_update
+                pieces.append(piece)
+                now = monotonic()
+                if not last_update or now - last_update >= PREVIEW_INTERVAL:
+                    self.preview.update("", "".join(pieces))
+                    last_update = now
+
+            result = await get_llm_client().complete(
+                feature="project_chat", model=self.chat_model, tier=tier, user_id=self.owner,
+                related_id=self.project_id, related_entity="project", trace_id=self.token.hex,
+                system=system, user=user, messages=messages, tools=tools, continuation=self.continuation,
+                temperature=0.2, reasoning_effort=reasoning_effort, prompt_version_id=prompt_version_id,
+                cache_response=False, on_token=stream, on_stream_reset=reset)
+            assistant = result.assistant
+            if not assistant or assistant.get("incomplete"):
+                raise HTTPException(502, "模型输出未完整结束，未提交本轮修改")
+            usage = {**input_basis, "model": result.model, "actual": result.first_input_tokens}
+            return {"assistant": assistant, "continuation": result.continuation, "model": result.model,
+                    "context_usage": usage if result.first_input_tokens else None,
+                    "tokens_in": result.tokens_in, "tokens_out": result.tokens_out,
+                    "cost_cny": str(result.cost_cny), "trace_id": self.token.hex}
+
+        result = await self.step(db, key, "model_result", perform, details={
+            "prompt_version_id": prompt_version_id, "schema": "AssistantMessage"})
+        self.continuation = result.get("continuation") or {}
+        assistant = result["assistant"]
+        self.preview.update("", "" if assistant.get("tool_calls") else assistant["content"])
+        return assistant
 
     async def load_steps(self, db):
         saved = await rows(db, """SELECT step_key,data->'result' AS result FROM project_session_events
             WHERE run_id=:id AND step_key IS NOT NULL AND kind<>'user_control'""", id=self.id)
         self.steps = {row["step_key"]: row["result"] for row in saved}
-
-    async def check_revision(self, db, revision):
-        async def snapshot():
-            return revision
-
-        start = await self.step(db, "project_revision", "project_snapshot", snapshot)
-        if start != revision:
-            raise HTTPException(409, "项目资料在中断期间有更新，请重新发送以使用最新资料")

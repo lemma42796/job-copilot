@@ -119,6 +119,7 @@ async def test_complete_with_schema_retry_succeeds() -> None:
     assert isinstance(result.parsed, JobInfo)
     # Tokens accumulate across the schema-retry call.
     assert result.tokens_in == 50
+    assert result.first_input_tokens == 20
     assert result.tokens_out == 14
     # And the logger still only sees ONE row (ADR-0004 D4).
     assert len(logger.calls) == 1

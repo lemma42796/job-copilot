@@ -24,25 +24,31 @@ _HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*)")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)")
 
 
-class ReadSection(BaseModel):
+class ToolArgs(BaseModel, extra="forbid", strict=True):
+    pass
+
+
+class ReadSection(ToolArgs):
     name: FileName
     heading: Heading | None = None
-    offset: int = Field(default=0, ge=0)
+    offset: int = Field(default=0, ge=0, description="所选范围内从零开始的字符偏移")
 
 
-class ListFiles(BaseModel):
+class ListFiles(ToolArgs):
     name_contains: FileName | None = None
     after: FileName | None = None
     limit: int = Field(default=20, ge=1, le=50)
 
 
-class SearchNotes(BaseModel):
-    groups: list[KeywordGroup] = Field(min_length=1, max_length=8)
+class SearchNotes(ToolArgs):
+    offset: int = Field(default=0, ge=0, description="结果分页偏移，续页传 next_offset")
+    limit: int = Field(default=12, ge=1, le=50, description="每页命中数")
+    groups: list[KeywordGroup] = Field(min_length=1, max_length=8, description="关键词组，组内或、组间且")
     name: FileName | None = None
     heading: Heading | None = None
 
 
-class SemanticSearch(BaseModel):
+class SemanticSearch(ToolArgs):
     query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
     name: FileName | None = None
     heading: Heading | None = None
@@ -124,11 +130,9 @@ async def check_owner(db: AsyncSession, project: int, owner: int) -> None:
         raise HTTPException(404, "找不到项目")
 
 
-async def list_files(db: AsyncSession, project: int, owner: int, req: ListFiles, *,
-                     revision: int) -> dict:
-    # 在同一个查询中检查版本，避免列出本轮版本快照之外的文件。
+async def list_files(db: AsyncSession, project: int, owner: int, req: ListFiles) -> dict:
     result = await db.execute(text("""
-        SELECT p.revision, ARRAY(
+        SELECT ARRAY(
             SELECT d.name FROM project_documents d WHERE d.project_id=p.id
                 AND (CAST(:name_contains AS text) IS NULL
                      OR strpos(lower(d.name), lower(:name_contains)) > 0)
@@ -141,15 +145,13 @@ async def list_files(db: AsyncSession, project: int, owner: int, req: ListFiles,
     page = result.mappings().one_or_none()
     if page is None:
         raise HTTPException(404, "找不到项目")
-    if page["revision"] != revision:
-        raise HTTPException(409, "项目资料已更新，请重新发送")
     names = page["names"][:req.limit]
     return {"names": names, "next_after": names[-1] if len(page["names"]) > req.limit else None}
 
 
 async def search_notes(
     db: AsyncSession, project: int, owner: int, req: SearchNotes, *, text_pool: ProjectTextPool | None = None,
-) -> list[dict]:
+) -> dict:
     args = {"project": project, "owner": owner, "name": req.name, "groups": json.dumps(req.groups)}
     # SQL 在原文上做整词串匹配。Python 只为 Markdown 标题提供字符范围。
     documents = OWNED_DOCUMENTS + " AND (CAST(:name AS text) IS NULL OR d.name=:name)"
@@ -163,7 +165,7 @@ async def search_notes(
                            "hi": s.end + 1, "heading": " / ".join(s.path)}
                           for s in sections)
         if not scopes:
-            return []
+            return {"matches": [], "next_offset": None}
     result = await db.execute(text("""
         WITH docs AS (
             SELECT d.id, d.name, d.version, d.content
@@ -179,26 +181,43 @@ async def search_notes(
         ), keyword_groups AS (
             SELECT terms, group_no
             FROM jsonb_array_elements(CAST(:groups AS jsonb)) WITH ORDINALITY AS g(terms, group_no)
-        )
-        SELECT s.id AS document_id, s.name, s.version, s.heading, found.hits
-        FROM scopes s
-        CROSS JOIN LATERAL (
-            SELECT count(*) AS matched_groups, jsonb_agg(jsonb_build_object(
-                'group', g.group_no, 'keyword', hit.keyword, 'offset', s.lo+hit.pos-2,
-                'line', 1+length(prefix.body)-length(replace(prefix.body, chr(10), '')),
-                'excerpt', substr(s.content, greatest(s.lo,s.lo+hit.pos-61),
-                    least(s.hi,greatest(s.lo,s.lo+hit.pos-61)+220)-greatest(s.lo,s.lo+hit.pos-61))
-            ) ORDER BY g.group_no) AS hits
-            FROM keyword_groups g
+        ), eligible AS (
+            SELECT s.*, lower(substr(s.content,s.lo,s.hi-s.lo)) AS body
+            FROM scopes s
+            WHERE NOT EXISTS (
+                SELECT 1 FROM keyword_groups g WHERE NOT EXISTS (
+                    SELECT 1 FROM jsonb_array_elements_text(g.terms) t(word)
+                    WHERE strpos(lower(substr(s.content,s.lo,s.hi-s.lo)),lower(t.word))>0
+                )
+            )
+        ), page AS (
+            SELECT s.id, s.name, s.version, s.heading, s.lo, s.hi, g.group_no,
+                   t.word, s.lo + h.pos - 1 AS absolute_pos
+            FROM eligible s CROSS JOIN keyword_groups g
+            CROSS JOIN LATERAL (SELECT DISTINCT word FROM jsonb_array_elements_text(g.terms) t(word)) t
             CROSS JOIN LATERAL (
-                SELECT term.keyword, strpos(lower(substr(s.content,s.lo,s.hi-s.lo)), lower(term.keyword)) AS pos
-                FROM jsonb_array_elements_text(g.terms) AS term(keyword)
-                WHERE strpos(lower(substr(s.content,s.lo,s.hi-s.lo)), lower(term.keyword)) > 0
-                ORDER BY pos, term.keyword LIMIT 1
-            ) hit
-            CROSS JOIN LATERAL (SELECT left(s.content,s.lo+hit.pos-2) AS body) prefix
-        ) found
-        WHERE found.matched_groups = (SELECT count(*) FROM keyword_groups)
-        ORDER BY s.name,s.lo LIMIT 12
-    """), {**args, "scopes": json.dumps(scopes), "section_only": req.heading is not None})
-    return [dict(row) for row in result.mappings()]
+                WITH RECURSIVE hits(pos,n) AS (
+                    SELECT strpos(s.body,lower(t.word)), 1
+                    UNION ALL
+                    SELECT h.pos + f.delta, h.n+1 FROM hits h
+                    CROSS JOIN LATERAL (
+                        SELECT strpos(substr(s.body,h.pos+1),lower(t.word)) AS delta
+                    ) f WHERE h.pos>0 AND f.delta>0 AND h.n<:take
+                )
+                SELECT pos FROM hits WHERE pos>0
+            ) h
+            ORDER BY s.name,s.id,s.lo,absolute_pos,g.group_no,t.word
+            LIMIT :page_size OFFSET :skip
+        )
+        SELECT p.id AS document_id,p.name,p.version,p.heading,p.group_no AS "group",
+               p.word AS keyword,p.absolute_pos-1 AS "offset",
+               p.absolute_pos-length(replace(left(d.content,p.absolute_pos-1),chr(10),'')) AS line,
+               substr(d.content,greatest(p.lo,p.absolute_pos-60),
+                      least(220,p.hi-greatest(p.lo,p.absolute_pos-60))) AS excerpt
+        FROM page p JOIN docs d ON d.id=p.id
+        ORDER BY p.name,p.id,p.lo,p.absolute_pos,p.group_no,p.word
+    """), {**args, "scopes": json.dumps(scopes), "section_only": req.heading is not None,
+           "take": req.offset + req.limit + 1, "page_size": req.limit + 1, "skip": req.offset})
+    matches = [dict(row) for row in result.mappings()]
+    return {"matches": matches[:req.limit],
+            "next_offset": req.offset + req.limit if len(matches) > req.limit else None}

@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from jobcopilot_api.services import project_rag, reranker
-from jobcopilot_api.services.project_agent import Decision
+from jobcopilot_api.services.project_search import SemanticSearch
 from jobcopilot_api.services.project_vectors import SearchDocument, SearchScope
 from jobcopilot_api.services.retrieval import fuse, lexical_rank
 
@@ -27,7 +27,7 @@ def test_invalid_ranking_falls_back(rows):
 
 @pytest.mark.parametrize("unavailable", [False, True])
 async def test_rag_limits_and_fallback(monkeypatch, unavailable):
-    req = Decision.model_validate({"rag_search": {"query": "消息", "name": "a.md"}}).rag_search
+    req = SemanticSearch(query="消息", name="a.md")
     lexical = [f"消息{i}" for i in range(50)]
     vector = [lexical[1], *(f"向量{i}" for i in range(49))]
     doc = SearchDocument(4, 5, "a.md", dict.fromkeys(lexical + vector, "标题"))

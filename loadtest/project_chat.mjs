@@ -33,6 +33,7 @@ const help = `用法：node loadtest/project_chat.mjs <up|run|probe|rabbit-bench
           和 PROJECT_CHAT_STUB_CONCURRENCY 分别覆盖
   run     按固定到达率逐档压测，任一门槛触发即停止
           主机 CPU 或内存压力达到门槛时停止发压和专用 API、Worker
+          --scenario notes          notes 查笔记（默认），direct 空项目直接回答
           --seconds 30              每档按固定速率持续发送的秒数
           --start-rate 16           起始速率（任务/秒）
           --rate-step 1             每档增加的任务/秒，省略时翻倍
@@ -159,7 +160,7 @@ function brokerPrefetch(stack, expectedPrefetch) {
   return { queue, active_consumers: consumers.length, prefetch_per_consumer: prefetch };
 }
 
-async function createFixture(signal = new AbortController().signal) {
+async function createFixture(signal = new AbortController().signal, scenario = scenarios.notes) {
   const tag = randomUUID();
   const email = `loadtest+${tag}@jobcopilot.local`;
   const password = randomUUID();
@@ -178,10 +179,10 @@ async function createFixture(signal = new AbortController().signal) {
   }
   const { access_token: token } = await post('/auth/register', { email, password, name: '项目对话压测' });
   const { id: project } = await post('/projects', { name: `项目对话压测 ${tag.slice(0, 8)}` }, token);
-  await post(`/projects/${project}/documents`, {
+  if (scenario === scenarios.notes) await post(`/projects/${project}/documents`, {
     name: fixtureFile, content: `# 队列\n\n${fixtureKeyword}：消息由 Worker 消费，执行进度通过 SSE 返回。\n`,
   }, token);
-  return { email, password, token, project };
+  return { email, password, token, project, scenario };
 }
 
 function prepareSessions(project, count) {
@@ -195,12 +196,20 @@ function prepareSessions(project, count) {
   return ids;
 }
 
-const expectedEvents = [
-  'Decision', 'start:list_files', 'list_files', 'Decision',
-  'start:read_section', 'read_section', 'Decision', 'start:search_notes', 'search_notes', 'Decision',
-];
+const scenarios = {
+  notes: {
+    message: `${prefix} 请从测试笔记解释队列流程。`,
+    tools: ['list_files', 'read_section', 'search_notes'],
+  },
+  direct: {
+    message: `${prefix} [direct] 请直接解释队列的作用。`,
+    tools: [],
+  },
+};
 
-function auditStage(project, sessions) {
+function auditStage(project, sessions, scenario) {
+  const expectedEvents = ['AssistantMessage'];
+  for (const tool of scenario.tools) expectedEvents.push(`start:${tool}`, tool, 'AssistantMessage');
   const rows = JSON.parse(sql(`
 WITH runs AS (
   SELECT r.* FROM project_turn_runs r JOIN project_sessions s ON s.id=r.session_id
@@ -210,9 +219,7 @@ WITH runs AS (
     CASE WHEN e.kind='model_result' THEN e.data->>'schema'
          WHEN e.kind='tool_started' THEN 'start:' || (e.data->>'tool')
          ELSE e.data->>'tool' END ORDER BY e.id
-  ) FILTER (WHERE e.kind='model_result' OR (e.kind IN ('tool_started','tool_result')
-    AND (e.data->>'tool' IN ('list_files','search_notes')
-         OR e.data#>>'{arguments,name}'=:'file'))) AS steps,
+  ) FILTER (WHERE e.kind IN ('model_result','tool_started','tool_result')) AS steps,
   min(e.created_at) FILTER (WHERE e.kind='queued') AS queued_at,
   min(e.created_at) FILTER (WHERE e.kind='running') AS started_at,
   count(*) FILTER (WHERE e.kind='running') AS claims,
@@ -237,17 +244,17 @@ SELECT coalesce(json_agg(json_build_object(
   'queue_exit_at_ms', extract(epoch FROM least(o.started_at, o.terminal_at)) * 1000,
   'verified', coalesce(r.published AND r.state='succeeded' AND o.steps=:'expected'::jsonb
     AND o.started_at >= o.queued_at
-    AND o.claims=1 AND o.replies=1 AND c.total=4 AND c.uncached=4 AND c.settled=4, false)
+    AND o.claims=1 AND o.replies=1 AND c.total=:calls AND c.uncached=:calls AND c.settled=:calls, false)
 )), '[]'::json)
 FROM runs r LEFT JOIN observed o ON o.run_id=r.id
 LEFT JOIN calls c ON c.trace_id=replace(r.turn_id::text, '-', '');`, {
-    project, first: sessions[0], last: sessions.at(-1), file: fixtureFile,
+    project, first: sessions[0], last: sessions.at(-1), calls: scenario.tools.length + 1,
     expected: JSON.stringify(expectedEvents),
   }));
   return new Map(rows.map(row => [row.session, row]));
 }
 
-async function sampleTurn(project, session, token, scheduled, timeout, index, resourceSignal) {
+async function sampleTurn({ project, token, scenario }, session, scheduled, timeout, index, resourceSignal) {
   const deadline = scheduled + timeout;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(0, deadline - performance.now()));
@@ -261,8 +268,8 @@ async function sampleTurn(project, session, token, scheduled, timeout, index, re
     const submitted = await fetch(path, {
       ...request, method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        content: `${prefix} 请从测试笔记解释队列流程。样本 ${index}`,
-        mode: 'auto', turn_id: randomUUID(), reasoning_effort: 'medium',
+        content: `${scenario.message} 样本 ${index}`,
+        model: 'qwen3.8-flash', turn_id: randomUUID(), reasoning_effort: 'medium',
       }),
     });
     if (performance.now() >= deadline) return { ...sample, outcome: 'timeout_submit' };
@@ -387,7 +394,7 @@ async function runStage(rate, options, fixture, signal) {
       samples[index] = { outcome, session, lag };
       continue;
     }
-    const pending = sampleTurn(fixture.project, session, fixture.token, scheduled, options['timeout-ms'], index, signal)
+    const pending = sampleTurn(fixture, session, scheduled, options['timeout-ms'], index, signal)
       .then(sample => { samples[index] = sample; })
       .finally(() => { inFlight.delete(pending); });
     inFlight.add(pending);
@@ -399,7 +406,7 @@ async function runStage(rate, options, fixture, signal) {
   let audit = new Map();
   let auditError = null;
   try {
-    audit = auditStage(fixture.project, sessions);
+    audit = auditStage(fixture.project, sessions, fixture.scenario);
   } catch (error) {
     auditError = error.message;
   }
@@ -536,11 +543,14 @@ async function run(options) {
   try {
     await once(guard, 'message', { signal });
     signal.throwIfAborted();
-    const fixture = await createFixture(signal);
+    const fixture = await createFixture(signal, scenarios[options.scenario]);
     report('benchmark_setup', {
       project: fixture.project, stack, broker, options,
       assumptions: '首字门槛从计划发送计时，完整任务耗时从实际提交计时。排队从数据库写入待执行记录到 Worker 开始执行，待执行任务数从首条登记起按发压时长分三段统计。',
-      scenario: '单个压测账号和项目，每条消息独立空会话。1 次意图识别 + 4 次决策，另有 Agent 固定的 2 次记忆读取。',
+      scenario: options.scenario,
+      message: fixture.scenario.message,
+      tools: fixture.scenario.tools,
+      expected_model_requests_per_task: fixture.scenario.tools.length + 1,
     });
     const step = options['rate-step'];
     for (let rate = options['start-rate']; ; rate = Math.min(step ? rate + step : rate * 2, options['max-rate'])) {
@@ -585,6 +595,7 @@ async function main() {
     allowPositionals: true,
     options: {
       help: { type: 'boolean', short: 'h' },
+      scenario: { type: 'string' },
       ...Object.fromEntries(Object.keys(runDefaults).map(key => [key, { type: 'string' }])),
     },
   });
@@ -606,11 +617,13 @@ async function main() {
     const next = encodeURIComponent(`/?project=${project}&session=new`);
     return report('browser_probe', {
       login_url: `${web}/login?manual=1&next=${next}`,
-      email, password, message: `${prefix} 请从测试笔记解释队列流程。`,
+      email, password, message: scenarios.notes.message,
     });
   }
-  const options = { ...runDefaults };
-  for (const [key, input] of Object.entries(values)) {
+  const { scenario = 'notes', ...numeric } = values;
+  if (!Object.hasOwn(scenarios, scenario)) throw new Error('--scenario 仅支持 notes 或 direct');
+  const options = { ...runDefaults, scenario };
+  for (const [key, input] of Object.entries(numeric)) {
     const value = Number(input);
     const min = key === 'max-queue-growth' ? 0 : 1;
     if (key === 'max-failure-rate' ? !(value >= 0 && value < 1) : !Number.isSafeInteger(value) || value < min) {

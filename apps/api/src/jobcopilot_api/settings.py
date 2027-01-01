@@ -39,6 +39,7 @@ class Settings(BaseSettings):
         default="postgresql+asyncpg://jobcopilot:jobcopilot@localhost:5432/jobcopilot",
     )
 
+    dashscope_store_responses: bool = True
     dashscope_api_key: str = Field(default="")
     deepseek_api_key: str = Field(default="", repr=False)
     dashscope_api_host: str = Field(default="")
@@ -55,6 +56,9 @@ class Settings(BaseSettings):
     llm_cache_enabled: bool = Field(default=True)
 
     # 同一进程内的文本生成和向量化请求共享并发上限。
+    project_max_model_steps: int = Field(default=16, ge=1)
+    project_max_tool_calls: int = Field(default=32, ge=1)
+    project_max_cost_cny: Decimal = Field(default=Decimal("2.00"), gt=0)
     project_redis_url: str = ""
     llm_redis_url: str = ""
     llm_quota_account: str = Field(default="default", pattern=r"^[A-Za-z0-9_-]+$")

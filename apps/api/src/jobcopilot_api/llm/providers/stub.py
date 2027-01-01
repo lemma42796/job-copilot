@@ -54,38 +54,48 @@ def _loadtest_decision(request: ProviderRequest) -> dict[str, Any] | None:
     context, _ = json.JSONDecoder().raw_decode(request.user.lstrip())
     if not context["request"].startswith(_LOADTEST_PREFIX):
         return None
-    observations = context["tools"]
-    summary = {"reasoning_summary": "我会先列出项目文件，再核对笔记原文和关键词。"}
+    if context["request"].startswith(f"{_LOADTEST_PREFIX} [direct] "):
+        return {"reply": "队列暂存待处理的任务，Worker 按可用并发取出并执行。"}
+    observations = []
+    if request.messages and request.messages[-1]["role"] == "tool":
+        call = request.messages[-2]["tool_calls"][0]
+        observations = [[{"tool": call["function"]["name"], "result": json.loads(request.messages[-1]["content"])}]]
     if not observations:
-        return {**summary, "list_files": {"name_contains": _LOADTEST_FILE}}
+        return {"list_files": {"name_contains": _LOADTEST_FILE}}
     last = observations[-1][0]
     result = last["result"]
     if last["tool"] == "list_files" and _LOADTEST_FILE in result.get("names", []):
-        return {**summary, "read_section": [{"name": _LOADTEST_FILE, "heading": "队列"}]}
+        return {"read_section": [{"name": _LOADTEST_FILE, "heading": "队列"}]}
     if last["tool"] == "read_section" and _LOADTEST_KEYWORD in result.get("text", ""):
-        return {**summary, "search_notes": {"name": _LOADTEST_FILE, "groups": [[_LOADTEST_KEYWORD]]}}
-    if last["tool"] == "search_notes" and isinstance(result, list) and any(
-        match["name"] == _LOADTEST_FILE and any(hit["keyword"] == _LOADTEST_KEYWORD for hit in match["hits"])
-        for match in result
+        return {"search_notes": {"name": _LOADTEST_FILE, "groups": [[_LOADTEST_KEYWORD]]}}
+    if last["tool"] == "search_notes" and isinstance(result, dict) and any(
+        match["name"] == _LOADTEST_FILE and match["keyword"] == _LOADTEST_KEYWORD
+        for match in result["matches"]
     ):
-        return {**summary, "reply": "已核对队列笔记。消息进入队列后由 Worker 消费，执行进度通过 SSE 返回。"}
-    return summary  # 工具未找到夹具，Agent 会将本轮标为失败。
+        return {"reply": "已核对队列笔记。消息进入队列后由 Worker 消费，执行进度通过 SSE 返回。"}
+    return {}  # 工具未找到夹具，Agent 会将本轮标为失败。
 
 
-async def _stream_loadtest_decision(decision: dict[str, Any], on_token: OnTokenCallback) -> str:
-    content = json.dumps(decision, ensure_ascii=False)
-    breaks = []
-    for key in ("reasoning_summary", "reply"):
-        if key in decision:
-            start = content.index(decision[key])
-            breaks.extend((start + 4, start + len(decision[key])))
-    start = 0
-    for end in (*breaks, len(content)):
-        if start:
-            await asyncio.sleep(0.2)
-        await on_token(content[start:end])
-        start = end
-    return content
+async def _native_response(request, on_token):
+    decision = _loadtest_decision(request)
+    if decision is None:
+        decision = {"reply": "stub 教练回复"}
+    content = decision.get("reply", "")
+    message = {"role": "assistant", "content": content}
+    for name in ("list_files", "read_section", "search_notes"):
+        if name in decision:
+            args = decision[name]
+            if isinstance(args, list):
+                args = args[0]
+            message["tool_calls"] = [{"id": f"stub_{len(request.messages or [])}", "type": "function",
+                                      "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}]
+    if content and on_token:
+        await on_token(content[:4])
+        await asyncio.sleep(0.2)
+        await on_token(content[4:])
+    return ProviderResponse(content=content, assistant=message,
+                            tokens_in=_tokens(json.dumps([request.messages, request.tools], ensure_ascii=False)),
+                            tokens_out=_tokens(json.dumps(message, ensure_ascii=False)), cached_tokens=0)
 
 
 class StubProvider(Provider):
@@ -98,26 +108,18 @@ class StubProvider(Provider):
         *,
         on_token: OnTokenCallback | None = None,
     ) -> ProviderResponse:
+        if request.tools:
+            async with _upstream_slot():
+                await asyncio.sleep(settings.stub_latency_s)
+                return await _native_response(request, on_token)
         if on_token is None:
             await stub_upstream_call()
             content = _project_reply(request)
         else:
             async with _upstream_slot():
                 await asyncio.sleep(settings.stub_latency_s)
-                decision = _loadtest_decision(request)
-                if decision is not None:
-                    content = await _stream_loadtest_decision(decision, on_token)
-                else:
-                    content = _project_reply(request)
-                    if request.feature == "project_chat" and request.response_format is not None:
-                        content = json.dumps({"reasoning_summary": "我会先结合项目资料确认问题重点。",
-                                              **json.loads(content)}, ensure_ascii=False)
-                        for start in range(0, len(content), 4):
-                            if start:
-                                await asyncio.sleep(0.05)
-                            await on_token(content[start:start + 4])
-                    else:
-                        await on_token(content)
+                content = _project_reply(request)
+                await on_token(content)
         return ProviderResponse(
             content=content,
             tokens_in=_tokens(request.system, request.user),

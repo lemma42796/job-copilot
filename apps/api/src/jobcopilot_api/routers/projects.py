@@ -15,6 +15,7 @@ from jobcopilot_api.infra import telemetry
 from jobcopilot_api.infra.auth import CurrentUserId
 from jobcopilot_api.infra.db import get_session, get_sessionmaker
 from jobcopilot_api.llm.tiers import ChatModel
+from jobcopilot_api.project_memory import GUIDE_NAME, PROJECT_GUIDE
 from jobcopilot_api.services import project_sessions, project_vectors
 from jobcopilot_api.services.project_jobs import MAX_TARGETS, JobDescription, attach_jobs
 from jobcopilot_api.services.project_search import SemanticSearch
@@ -81,6 +82,10 @@ async def create_project(payload: ProjectInput, session: Session, user_id: Curre
     project_id = await session.scalar(text(
         "INSERT INTO projects(user_id, name) VALUES (:owner, :name) RETURNING id"
     ), {"owner": user_id, "name": payload.name})
+    await session.execute(text("""
+        INSERT INTO project_documents(project_id, name, content, agent_writable)
+        VALUES (:project, :name, :content, true)
+    """), {"project": project_id, "name": GUIDE_NAME, "content": PROJECT_GUIDE})
     await project_sessions.create_session(session, project_id, default=True)
     await session.commit()
     return {"id": project_id, "name": payload.name, "sessions": []}
@@ -280,8 +285,10 @@ async def control_turn(response: Response, project: Project, session_id: int, ru
 async def session_log(project: Project, session_id: int, session: Session,
                       before: int | None = Query(default=None, ge=1), limit: int = Query(default=25, ge=1, le=50)):
     await project_sessions.require_session(session, project, session_id)
-    return await rows(session, """SELECT id,run_id,kind,data,created_at FROM project_session_events
-        WHERE session_id=:id AND (CAST(:before AS bigint) IS NULL OR id<:before)
+    return await rows(session, """SELECT id,run_id,kind,
+            data #- '{result,continuation}' #- '{result,assistant_text}' #- '{result,assistant,reasoning_content}' AS data,created_at
+        FROM project_session_events
+        WHERE session_id=:id AND kind<>'model_transcript' AND (CAST(:before AS bigint) IS NULL OR id<:before)
         ORDER BY id DESC LIMIT :limit""", id=session_id, before=before, limit=limit)
 
 

@@ -169,6 +169,13 @@ def responses_tool_price_table() -> dict[str, ToolCallPricing]:
 _PER_MILLION = Decimal("1000000")
 
 
+def web_cost(model: str, searches: int, reads: int) -> Decimal:
+    if model == DEEPSEEK:
+        return Decimal(0)
+    return (_RESPONSES_TOOL_TABLE["web_search"].per_1k_calls * searches
+            + _RESPONSES_TOOL_TABLE["web_extractor"].per_1k_calls * reads) / 1000
+
+
 def cost_for(
     *,
     model: str,

@@ -14,7 +14,9 @@ from jobcopilot_api.infra.prompts import load_prompt_versions
 from jobcopilot_api.infra.queue import RabbitMQJobQueue
 from jobcopilot_api.llm.errors import LLMAuthError, LLMSchemaInvalidError
 from jobcopilot_api.services import project_agent
+from jobcopilot_api.services.model_billing import turn_budget
 from jobcopilot_api.services.project_sessions import TurnInput, add_event, rows
+from jobcopilot_api.services.project_tools import TOOL_PROTOCOL_VERSION
 from jobcopilot_api.services.project_turn import RunStopped, TurnRun
 from jobcopilot_api.settings import settings
 
@@ -22,6 +24,24 @@ log = structlog.get_logger(__name__)
 LEASE_SECONDS = 45
 LEASE_TIME = f"interval '{LEASE_SECONDS} seconds'"
 HEARTBEAT_SECONDS = 10
+CHAT_PROMPT = ("project_chat", "v3.2.0")
+SUMMARY_PROMPT = ("project_session_summary", "v1.0.0")
+WEB_PROMPT = ("project_web", "v1.0.0")
+EXECUTION_VERSIONS = {
+    **dict((CHAT_PROMPT, SUMMARY_PROMPT, WEB_PROMPT)),
+    "tool_protocol": TOOL_PROTOCOL_VERSION,
+}
+
+
+async def start_execution(db, run: TurnRun) -> bool:
+    # 领取事务已锁定任务行。只看第一次领取，取消暂停也会产生 running 事件。
+    first = await rows(db, """SELECT data->'versions' AS versions FROM project_session_events
+        WHERE run_id=:run AND kind='running' ORDER BY id LIMIT 1""", run=run.id)
+    if first and first[0]["versions"] != EXECUTION_VERSIONS:
+        await run.end(db, "failed", "本轮与当前版本不兼容，无法继续，请重新发送消息")
+        return False
+    await add_event(db, run.session_id, "running", {"versions": EXECUTION_VERSIONS}, run_id=run.id)
+    return True
 
 
 async def dispatch(queue: RabbitMQJobQueue, stop: asyncio.Event) -> None:
@@ -84,8 +104,9 @@ async def handle(run_id, prompts, text_pool: ProjectTextPool) -> None:
             return
         row = claimed[0]
         run = TurnRun(run_id, row["session_id"], row["project_id"], row["user_id"], row["turn_id"], lease,
-                      prompts[("project_session_summary", "v1.0.0")])
-        await add_event(db, run.session_id, "running", {}, run_id=run.id)
+                      prompts[SUMMARY_PROMPT], prompts[WEB_PROMPT])
+        if not await start_execution(db, run):
+            return
 
     carrier = row.get("carrier") or {}
     with telemetry.stage("chat.claim", carrier=carrier, run_id=run_id, since=claim_started):
@@ -99,6 +120,7 @@ async def execute(run: TurnRun, row: dict, prompts, text_pool: ProjectTextPool, 
     run.preview.valid_until = started + LEASE_SECONDS
     publisher = asyncio.create_task(run.preview.publish())
     pulse = asyncio.create_task(heartbeat(run))
+    budget = turn_budget.set((run.token.hex, settings.project_max_cost_cny))
     try:
         async with get_sessionmaker()() as db:
             await run.load_steps(db)
@@ -107,7 +129,7 @@ async def execute(run: TurnRun, row: dict, prompts, text_pool: ProjectTextPool, 
             run.chat_model = payload.model
             # 兼容旧客户端的显式模式，只作为提示，不限制后续对话。
             messages = await project_agent.respond(
-                db, run, payload.content, prompts[("project_chat", "v2.0.0")],
+                db, run, payload.content, prompts[CHAT_PROMPT],
                 hint=payload.mode if payload.mode not in ("auto", "chat") else None,
                 reasoning_effort=payload.reasoning_effort, images=payload.images, text_pool=text_pool)
             # 回复、项目记忆和回合终态在同一事务中提交。
@@ -124,6 +146,7 @@ async def execute(run: TurnRun, row: dict, prompts, text_pool: ProjectTextPool, 
         log.exception("project_turn_failed", run_id=run.id)
         await record_failure(run, exc)
     finally:
+        turn_budget.reset(budget)
         pulse.cancel()
         publisher.cancel()
         await asyncio.gather(pulse, publisher, return_exceptions=True)

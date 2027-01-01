@@ -1,65 +1,48 @@
 """项目内的原文读取、关键词搜索、记忆编辑和学习对话。"""
 import json
-import re
 from hashlib import sha256
 
 from fastapi import HTTPException
-from pydantic import BaseModel, Field
+from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from jobcopilot_api.infra.project_text_pool import ProjectTextPool
 from jobcopilot_api.infra.prompts import LoadedPrompt
 from jobcopilot_api.llm.tiers import ReasoningEffort, Tier
-from jobcopilot_api.services import project_rag, project_search, project_vectors
+from jobcopilot_api.project_memory import GUIDE_NAME, PROJECT_GUIDE
+from jobcopilot_api.services import project_search
 from jobcopilot_api.services.project_context import fit_prompt, session_history
+from jobcopilot_api.services.project_edits import apply_edits, commit_edits
 from jobcopilot_api.services.project_jobs import JobDescription, attach_jobs
-from jobcopilot_api.services.project_search import ListFiles, ReadSection, SearchNotes, SemanticSearch, excerpt
-from jobcopilot_api.services.project_sessions import rows, saved_turn
-from jobcopilot_api.services.project_turn import TurnRun, VisibleOutput
+from jobcopilot_api.services.project_search import excerpt
+from jobcopilot_api.services.project_sessions import add_event, rows, saved_turn
+from jobcopilot_api.services.project_tools import registry
+from jobcopilot_api.services.project_turn import TurnRun
+from jobcopilot_api.settings import settings
 
 
 TOOL_ATTEMPT_LIMIT = 2
 
 
-class Edit(BaseModel):
-    name: str
-    before: str
-    after: str
-
-
-class Decision(VisibleOutput):
-    read_section: list[ReadSection] = Field(default_factory=list, max_length=12)
-    list_files: ListFiles | None = None
-    search_notes: SearchNotes | None = None
-    semantic_search: SemanticSearch | None = None
-    rag_search: SemanticSearch | None = None
-    edits: list[Edit] = Field(default_factory=list, max_length=24)
-    save_jobs: list[JobDescription] = Field(default_factory=list, max_length=5)
-    reply: str = ""
+def legacy_message(output, step):
+    calls = []
+    for name in ("read_section", "list_files", "search_notes", "semantic_search", "rag_search", "edits", "save_jobs"):
+        args = output.get(name)
+        if args is None:
+            continue
+        for arg in (args if isinstance(args, list) else [args]):
+            calls.append({"id": f"legacy_{step}_{len(calls)}", "type": "function",
+                          "function": {"name": name, "arguments": json.dumps(arg, ensure_ascii=False)}})
+    message = {"role": "assistant", "content": output.get("reply", "")}
+    if calls:
+        message["tool_calls"] = calls
+    return message
 
 
 def tool_key(name, req):
     arguments = json.dumps(req.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
     return f"tool:{name}:" + sha256(arguments.encode()).hexdigest()
-
-
-def apply_edits(edits, versions, originals, writable):
-    updated = {}
-    for edit in edits:
-        name = edit.name
-        if name not in versions and name not in updated:
-            if edit.before or not re.fullmatch(r"[^/\\\x00\r\n]{1,250}\.md", name):
-                raise ValueError("新专题名称或修改位置无效")
-            updated[name] = edit.after
-            continue
-        if name not in updated and (name not in writable or name not in originals):
-            raise ValueError("该文件只读，请换用其他文件或在对话中回复")
-        old = updated.get(name, originals.get(name, ""))
-        if not edit.before or old.count(edit.before) != 1:
-            raise ValueError("AI 没有定位到唯一的原文，请重试")
-        updated[name] = old.replace(edit.before, edit.after, 1)
-    return updated
 
 
 async def respond(
@@ -69,20 +52,25 @@ async def respond(
     text_pool: ProjectTextPool | None = None,
 ):
     project, owner = run.project_id, run.owner
-    state = (await rows(db, """SELECT name, revision, targets, resume_id FROM projects
+    state = (await rows(db, """SELECT name, targets, resume_id FROM projects
         WHERE id=:p AND user_id=:u""", p=project, u=owner))[0]
-    await run.check_revision(db, state["revision"])
-    documents = await rows(db, "SELECT d.name,d.version,d.agent_writable " + project_search.OWNED_DOCUMENTS
-                           + " ORDER BY d.id", project=project, owner=owner)
-    versions = {d["name"]: d["version"] for d in documents}
+    documents = await rows(db, """SELECT d.name,d.agent_writable,
+        CASE WHEN d.name=:guide AND d.agent_writable THEN left(d.content, 2000) END AS guide
+        """ + project_search.OWNED_DOCUMENTS + " ORDER BY d.id",
+        project=project, owner=owner, guide=GUIDE_NAME)
+    guide = next((d["guide"] for d in documents if d["name"] == GUIDE_NAME), None)
+    # 旧模板包含已取消的固定流程，保留原文件供查阅，不作为本轮默认规则。
+    if not guide or guide.startswith("# 项目文档使用规则"):
+        guide = PROJECT_GUIDE
+    names = [d["name"] for d in documents]
     writable = {d["name"] for d in documents if d["agent_writable"]}
     originals = {}
 
     async def load_original(name):
-        if name in versions and name not in originals:
-            doc = await rows(db, "SELECT d.content,d.version " + project_search.OWNED_DOCUMENTS
+        if name in names and name not in originals:
+            doc = await rows(db, "SELECT d.content " + project_search.OWNED_DOCUMENTS
                              + " AND d.name=:name", project=project, owner=owner, name=name)
-            if not doc or doc[0]["version"] != versions[name]:
+            if not doc:
                 raise HTTPException(409, "项目资料已更新，请重新发送")
             originals[name] = doc[0]["content"]
 
@@ -92,9 +80,9 @@ async def respond(
         await load_original(req.name)
         return excerpt(originals[req.name], req) if req.name in originals else {"error": "找不到文件"}
 
-    async def call_tool(name, req, perform):
+    async def call_tool(name, req, perform, call_id):
         key = tool_key(name, req)
-        details = {"tool": name, "arguments": req.model_dump(mode="json")}
+        details = {"tool": name, "call_id": call_id, "arguments": req.model_dump(mode="json")}
 
         async def started():
             return True
@@ -144,20 +132,25 @@ async def respond(
     if state["resume_id"] is not None:
         resume = await rows(db, """SELECT content_md FROM resumes WHERE user_id=:u
             AND deleted_at IS NULL AND id=:id""", u=owner, id=state["resume_id"])
-    summary, history = await session_history(db, run)
+    history = await session_history(db, run)
     context = {"project_id": project, "project": state["name"], "request": message,
-               "history": history, "history_summary": summary, "tools": []}
+               "tools": [], "memory_guide": guide}
+    run.continuation = history.continuation
     if hint:
         context["request_hint"] = hint
     if jds:
         context["jobs"] = [{**targets[j["id"]], "title": j["title"]} for j in jds]
-    if versions:
-        context["files"] = [{"name": name, "editable": name in writable} for name in list(versions)[:50]]
-        context["file_count"] = len(versions)
-    previous = await rows(db, """SELECT state, payload->>'content' AS content FROM project_turn_runs
-        WHERE session_id=:session AND id<:run ORDER BY id DESC LIMIT 1""", session=run.session_id, run=run.id)
+    if names:
+        context["files"] = [{"name": name, "editable": name in writable} for name in names[:50]]
+        context["file_count"] = len(names)
+    previous = await rows(db, """SELECT r.state, r.payload->>'content' AS content,
+            e.data#>'{result,context_usage}' AS usage
+        FROM project_turn_runs r LEFT JOIN project_session_events e
+            ON e.run_id=r.id AND e.step_key='agent_decision:0'
+        WHERE r.session_id=:session AND r.id<:run ORDER BY r.id DESC LIMIT 1""", session=run.session_id, run=run.id)
     if previous and previous[0]["state"] in ("paused", "interrupted"):
         context["unfinished_request"] = previous[0]["content"]
+    adjustment = history.adjustment(previous[0]["usage"], run.chat_model) if previous else 0
     image_parts = [{"type": "image_url", "image_url": {"url": image}} for image in images or ()]
     # 将原始输入作为可分页读取的虚拟文件，避免每次练习都塞入全部 JD。
     sources = {f"JD/{j['id']}": j["raw_text"] for j in jds}
@@ -165,103 +158,120 @@ async def respond(
         sources["简历/当前"] = resume[0]["content_md"]
     if sources:
         context["sources"] = list(sources)
-    seen_tools = set()
-    invalid_edits = set()
-    # 不重放旧版固定流程生成的决策。
-    step = 0
-    while True:
-        user = await fit_prompt(db, run, prompt, context)
-        messages = None
+    edits, jobs = [], []
+
+    async def edit(req):
+        if len(edits) >= 24:
+            return {"error": "本轮最多暂存24次修改"}
+        if req.name in writable:
+            await load_original(req.name)
+        try:
+            apply_edits([*edits, req], names, originals, writable)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        return {"staged": True, "name": req.name}
+
+    async def save_job(req):
+        if images and not message.strip():
+            return {"error": "请用户明确要求保存图片中的岗位"}
+        if len(jobs) >= 5:
+            return {"error": "本轮最多暂存5个岗位"}
+        return {"staged": True, "title": req.title}
+
+    async def web_search(req):
+        await db.commit()  # 不持有归属检查的数据库连接等待公网检索。
+        return await run.search_web(req.query)
+
+    tools = registry(db, project, owner, text_pool, read_section, edit, save_job, web_search)
+    definitions = [tool.definition(name) for name, tool in tools.items()]
+    staged = set()
+    count = 0
+    previous_calls = set()
+
+    async def execute_call(call):
+        fn = call["function"]
+        name = fn["name"]
+        tool = tools.get(name)
+        if not tool:
+            return {"error": "未知工具，请使用已注册工具"}
+        try:
+            req = tool.args.model_validate_json(fn["arguments"])
+            if r"\u0000" in req.model_dump_json():
+                raise ValueError()
+            job = JobDescription.model_validate(req.model_dump()) if name == "save_jobs" else None
+        except ValueError as exc:
+            return {"error": "参数无效，请按工具定义修正",
+                    "fields": [list(e["loc"]) for e in exc.errors()] if isinstance(exc, ValidationError) else []}
+        result = await call_tool(name, req, tool.execute, call["id"])
+        # 中断恢复时 step 返回已持久化的结果。按原始顺序重建暂存区，不重复执行写操作。
+        key = tool_key(name, req)
+        if name in ("edits", "save_jobs") and result.get("staged") and key not in staged:
+            if name == "edits":
+                if req.name in writable:
+                    await load_original(req.name)
+                edits.append(req)
+            else:
+                jobs.append(job)
+            staged.add(key)
+        return result
+
+    for step in range(settings.project_max_model_steps):
+        key = f"agent_decision:{step}"
+        saved = run.steps.get(key, {})
+        (items, start), basis = await fit_prompt(db, run, prompt, context, history, definitions,
+                                                len(image_parts), text_pool, adjustment)
+        user = items[start]["content"]
+        messages = [{"role": "system", "content": prompt.system}, *items]
         if image_parts:
-            messages = [
-                {"role": "system", "content": prompt.system},
-                {"role": "user", "content": [*image_parts, {"type": "text", "text": user}]},
-            ]
-        decision = await run.model(db, f"agent_decision:{step}", Decision, tier=Tier.STANDARD,
-            system=prompt.system, temperature=0.2, reasoning_effort=reasoning_effort,
-            user=user, messages=messages, prompt_version_id=prompt.id, preview_field="reply")
-        step += 1
-        if image_parts and not message:
-            decision.save_jobs = []
-        requests = [("read_section", req, read_section) for req in decision.read_section]
-        if decision.list_files:
-            requests.append(("list_files", decision.list_files,
-                lambda q: project_search.list_files(db, project, owner, q, revision=state["revision"])))
-        if decision.search_notes:
-            requests.append(("search_notes", decision.search_notes,
-                lambda q: project_search.search_notes(db, project, owner, q, text_pool=text_pool)))
-        if decision.semantic_search:
-            requests.append(("semantic_search", decision.semantic_search,
-                lambda q: project_vectors.semantic_search(db, project, owner, q, text_pool=text_pool)))
-        if decision.rag_search:
-            requests.append(("rag_search", decision.rag_search,
-                lambda q: project_rag.rag_search(db, project, owner, q, revision=state["revision"], text_pool=text_pool)))
-
-        if decision.reply.strip() and all(tool_key(name, req) in seen_tools for name, req, _ in requests):
-            try:
-                # 恢复时工具结果来自日志，编辑仍以当前版本的完整原文校验。
-                for edit in decision.edits:
-                    if edit.name in writable:
-                        await load_original(edit.name)
-                updated = apply_edits(decision.edits, versions, originals, writable)
-            except ValueError as exc:
-                invalid = (str(exc), tuple(edit.model_dump_json() for edit in decision.edits))
-                if invalid in invalid_edits:
-                    raise HTTPException(502, str(exc)) from exc
-                invalid_edits.add(invalid)
-                context["tools"].append({"edit_error": str(exc)})
-                run.clear_reply_preview()
-                continue
+            messages[start + 1] = {"role": "user", "content": [*image_parts, {"type": "text", "text": user}]}
+        if "output" in saved and "assistant" not in saved:
+            # 升级前已落盘的模型步骤只读回放，不再次请求模型。
+            assistant = legacy_message(saved["output"], step)
+            run.continuation = {}
+        else:
+            assistant = await run.generate(db, key, tier=Tier.STANDARD, input_basis=basis,
+                system=prompt.system, reasoning_effort=reasoning_effort, user=user, messages=messages,
+                tools=definitions, prompt_version_id=prompt.id)
+        usage = run.steps.get(key, {}).get("context_usage")
+        adjustment = 0
+        if usage and all(usage.get(k) == v for k, v in basis.items()):
+            adjustment = usage["actual"] - basis["estimated"]
+        calls = assistant.get("tool_calls", [])
+        if not calls:
+            reply = assistant["content"]
+            if not reply.strip():
+                raise HTTPException(502, "教练未返回正文或工具调用")
             break
-        if not requests:
-            raise HTTPException(502, "教练没有回复，也没有请求新的工具操作")
-
-        run.clear_reply_preview()
-        observations = []
-        for name, req, perform in requests:
-            key = tool_key(name, req)
-            if key in seen_tools:
-                continue
-            seen_tools.add(key)
-            found = await call_tool(name, req, perform)
-            observations.append({"tool": name, "request": req.model_dump(), "result": found})
-        if observations:
-            context.pop("repeated_tools", None)
-            context["tools"].append(observations)
-        elif "repeated_tools" in context:
-            raise HTTPException(502, "教练反复请求同一个工具和参数，请换一种提问方式")
-        else:
-            context["repeated_tools"] = "这些工具参数已经执行过。使用已有结果作答，或请求不同的工具参数。"
-
+        ids = [call.get("id") for call in calls]
+        if not all(ids) or len(set(ids)) != len(ids):
+            raise HTTPException(502, "工具调用标识缺失或重复")
+        count += len(calls)
+        if count > settings.project_max_tool_calls:
+            raise HTTPException(422, "本轮工具调用次数达到上限，未提交修改")
+        signature = {(c["function"]["name"], c["function"]["arguments"]) for c in calls}
+        if signature == previous_calls and "output" not in saved:
+            raise HTTPException(502, "教练重复请求相同工具，未提交修改")
+        previous_calls = signature
+        group = [assistant]
+        for call in calls:
+            result = await execute_call(call)
+            group.append({"role": "tool", "tool_call_id": call["id"],
+                          "content": json.dumps(result, ensure_ascii=False)})
+        context["tools"].append(group)
+    else:
+        raise HTTPException(422, "本轮模型决策次数达到上限，未提交修改")
     await run.ready(db, hold=True)
-    if decision.save_jobs:
-        current_revision = await db.scalar(text("""SELECT revision FROM projects
-            WHERE id=:p AND user_id=:u FOR NO KEY UPDATE"""), {"p": project, "u": owner})
-        if current_revision != state["revision"]:
-            raise HTTPException(409, "项目资料已更新，请重新发送")
-    if updated:
-        revision = await db.scalar(text("""UPDATE projects SET revision=revision+1
-            WHERE id=:p AND user_id=:u AND revision=:rev RETURNING revision"""),
-            {"p": project, "u": owner, "rev": state["revision"]})
-        if revision is None:
-            raise HTTPException(409, "项目已更新，请重新发送")
-    for name, content in updated.items():
-        args = {"p": project, "name": name, "content": content}
-        if name in versions:
-            sql = """UPDATE project_documents SET content=:content, version=version+1
-                WHERE project_id=:p AND name=:name AND version=:version AND agent_writable RETURNING id"""
-            args["version"] = versions[name]
-        else:
-            sql = """INSERT INTO project_documents(project_id,name,content,agent_writable)
-                VALUES (:p,:name,:content,true) ON CONFLICT DO NOTHING RETURNING id"""
-        if await db.scalar(text(sql), args) is None:
-            raise HTTPException(409, "项目记忆已更新，请重新发送")
-    reply = decision.reply
-    if decision.save_jobs:
-        await attach_jobs(db, project, owner, decision.save_jobs,
+    if edits:
+        await commit_edits(db, project, owner, edits)
+    if jobs:
+        await attach_jobs(db, project, owner, jobs,
                                  source="image_upload" if images else "text_paste", reuse=True)
     for role, content in [("user", message), ("assistant", reply)]:
         await db.execute(text("""INSERT INTO project_messages(project_id,session_id,turn_id,role,content)
             VALUES (:p,:session,:token,:role,:content)"""),
             {"p": project, "session": run.session_id, "token": run.token, "role": role, "content": content})
+    # 同问答一起提交。原图不重复写入历史，下一轮前缀校验会自动回退。
+    await add_event(db, run.session_id, "model_transcript",
+                    {"messages": [*items[start:], assistant], "model": run.chat_model, "continuation": run.continuation},
+                    run_id=run.id, key="transcript")
     return await saved_turn(db, run.session_id, run.token)
